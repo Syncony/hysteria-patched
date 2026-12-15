@@ -1,4 +1,4 @@
-From ebef83921f4fd81d5b0fe134cbceb0de408b406c Mon Sep 17 00:00:00 2001
+From 4f7292a8c9f4bc86fb700d017911e61554797195 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:06:36 +0800
 Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
@@ -6,14 +6,19 @@ Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
 ---
  app/cmd/client.go                             |   74 +-
  app/cmd/server.go                             |   27 +-
- core/internal/congestion/bbr/bbr_sender.go    |   23 +-
+ core/internal/congestion/bbr/bbr_sender.go    |  201 +-
+ .../congestion/bbr/bbr_sender_test.go         |   91 +
  core/internal/congestion/brutal/brutal.go     |  247 ++-
  .../internal/congestion/brutal/brutal_test.go |  163 +-
- extras/obfs/tsubasa_conn.go                   | 1654 +++++++++++++++++
- extras/obfs/tsubasa_fec.go                    |  598 ++++++++
+ extras/obfs/tsubasa_batch_linux.go            |   81 +
+ extras/obfs/tsubasa_batch_other.go            |   16 +
+ extras/obfs/tsubasa_conn.go                   | 1738 +++++++++++++++++
+ extras/obfs/tsubasa_fec.go                    |  612 ++++++
  extras/obfs/tsubasa_proto.go                  |  543 +++++
- extras/obfs/tsubasa_test.go                   |  396 +++
- 9 files changed, 3612 insertions(+), 113 deletions(-)
+ extras/obfs/tsubasa_test.go                   |  484 +++++
+ 12 files changed, 4157 insertions(+), 120 deletions(-)
+ create mode 100644 extras/obfs/tsubasa_batch_linux.go
+ create mode 100644 extras/obfs/tsubasa_batch_other.go
  create mode 100644 extras/obfs/tsubasa_conn.go
  create mode 100644 extras/obfs/tsubasa_fec.go
  create mode 100644 extras/obfs/tsubasa_proto.go
@@ -204,10 +209,69 @@ index 7f64259..17856c8 100644
  		// See the client side: Mimic and GSO are mutually exclusive.
  		DisableGSO: c.Mimic.Enabled,
 diff --git a/core/internal/congestion/bbr/bbr_sender.go b/core/internal/congestion/bbr/bbr_sender.go
-index 4185311..875fff0 100644
+index 4185311..0beb89a 100644
 --- a/core/internal/congestion/bbr/bbr_sender.go
 +++ b/core/internal/congestion/bbr/bbr_sender.go
-@@ -482,7 +482,10 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
+@@ -64,8 +64,30 @@ const (
+ 	// Flag.
+ 	defaultStartupFullLossCount  = 8
+ 	quicBbr2DefaultLossThreshold = 0.02
++
++	// Random-loss compensation & HyStart++ startup queue detection.
++	bbrMaxRandomLoss      = 0.30
++	bbrStartupQueueRTT    = 1.25
++	bbrStartupQueueRounds = 3
++	bbrFateMinBytes       = 64 << 10
++	bbrPhaseRingSize      = 4096
++	bbrPhaseRingMask      = bbrPhaseRingSize - 1
++	bbrFateDrain          = 0
++	bbrFateCruise         = 1
++	bbrFateUncounted      = 2
+ )
+ 
++type bbrPhaseFate struct {
++	delivered float64
++	lost      float64
++}
++
++type bbrSentPhase struct {
++	pn    congestion.PacketNumber
++	phase uint8
++	valid bool
++}
++
+ type bbrMode int
+ 
+ const (
+@@ -313,6 +335,19 @@ type bbrSender struct {
+ 	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
+ 	bytesInFlight congestion.ByteCount
+ 
++	// HyStart++-style queue detection during STARTUP.
++	roundMinRtt           time.Duration
++	startupInflatedRounds int
++
++	// Phase-separated loss accounting to distinguish random loss from congestion.
++	sentPhases    [bbrPhaseRingSize]bbrSentPhase
++	fate          [2]bbrPhaseFate
++	lossDown      float64
++	lossUp        float64
++	fateRuns      int
++	cruiseRuns    int
++	fateCongested bool
++
+ 	debug bool
+ }
+ 
+@@ -457,6 +492,7 @@ func (b *bbrSender) OnPacketSent(
+ 		b.exitingQuiescence = true
+ 	}
+ 
++	b.recordPacketPhase(packetNumber)
+ 	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
+ }
+ 
+@@ -482,7 +518,12 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
  
  // OnRetransmissionTimeout implements the SendAlgorithm interface.
  func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
@@ -215,11 +279,231 @@ index 4185311..875fff0 100644
 +	if packetsRetransmitted {
 +		b.numLossEventsInRound = 0
 +		b.bytesLostInRound = 0
++		b.roundMinRtt = 0
++		b.startupInflatedRounds = 0
 +	}
  }
  
  // SetMaxDatagramSize implements the SendAlgorithm interface.
-@@ -1046,14 +1049,20 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
+@@ -549,14 +590,17 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+ 
+ 	b.maybeAppLimited(priorInFlight)
+ 
+-	// Update bytesInFlight
++	// Update bytesInFlight and phase-separated loss accounting.
+ 	b.bytesInFlight = priorInFlight
+ 	for _, p := range ackedPackets {
+ 		b.bytesInFlight -= p.BytesAcked
++		b.recordFate(p.PacketNumber, p.BytesAcked, false)
+ 	}
+ 	for _, p := range lostPackets {
+ 		b.bytesInFlight -= p.BytesLost
++		b.recordFate(p.PacketNumber, p.BytesLost, true)
+ 	}
++	b.foldFate()
+ 
+ 	if len(ackedPackets) != 0 {
+ 		lastAckedPacket := ackedPackets[len(ackedPackets)-1].PacketNumber
+@@ -582,6 +626,9 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+ 
+ 	if sample.sampleRtt != infRTT {
+ 		minRttExpired = b.maybeUpdateMinRtt(eventTime, sample.sampleRtt)
++		if b.roundMinRtt == 0 || sample.sampleRtt < b.roundMinRtt {
++			b.roundMinRtt = sample.sampleRtt
++		}
+ 	}
+ 	bytesLost = b.sampler.TotalBytesLost() - totalBytesLostBefore
+ 
+@@ -599,8 +646,12 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+ 	}
+ 
+ 	// Handle logic specific to STARTUP and DRAIN modes.
+-	if isRoundStart && !b.isAtFullBandwidth {
+-		b.checkIfFullBandwidthReached(&lastPacketSendState)
++	if isRoundStart {
++		if !b.isAtFullBandwidth {
++			b.checkIfFullBandwidthReached(&lastPacketSendState)
++			b.checkStartupQueue()
++		}
++		b.roundMinRtt = 0
+ 	}
+ 
+ 	b.maybeExitStartupOrDrain(eventTime)
+@@ -701,9 +752,12 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
+ 	return max(congestionWindow, b.minCongestionWindow)
+ }
+ 
+-// The target congestion window during PROBE_RTT.
++// The target congestion window during PROBE_RTT: half BDP (BBRv2 style),
++// floored at minCongestionWindow, avoiding a 4-packet near-stall on high-BDP paths.
+ func (b *bbrSender) probeRttCongestionWindow() congestion.ByteCount {
+-	return b.minCongestionWindow
++	bdp := bdpFromRttAndBandwidth(b.getMinRtt(), b.bandwidthEstimate())
++	halfBdp := congestion.ByteCount(0.5 * float64(bdp))
++	return max(b.minCongestionWindow, halfBdp)
+ }
+ 
+ func (b *bbrSender) maybeUpdateMinRtt(now monotime.Time, sampleMinRtt time.Duration) bool {
+@@ -723,6 +777,8 @@ func (b *bbrSender) enterStartupMode(now monotime.Time) {
+ 	// b.maybeTraceStateChange(logging.CongestionStateStartup)
+ 	b.pacingGain = b.highGain
+ 	b.congestionWindowGain = b.highCwndGain
++	b.roundMinRtt = 0
++	b.startupInflatedRounds = 0
+ 
+ 	if b.debug {
+ 		b.debugPrint("Phase: STARTUP")
+@@ -797,6 +853,109 @@ func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight conges
+ 	}
+ }
+ 
++func (b *bbrSender) currentFatePhase() uint8 {
++	switch {
++	case b.sampler.IsAppLimited():
++		return bbrFateDrain
++	case b.mode == bbrModeDrain:
++		return bbrFateDrain
++	case b.mode != bbrModeProbeBw:
++		return bbrFateUncounted
++	case b.pacingGain < 1.0:
++		return bbrFateDrain
++	case b.pacingGain > 1.0:
++		return bbrFateUncounted
++	default:
++		return bbrFateCruise
++	}
++}
++
++func (b *bbrSender) recordPacketPhase(pn congestion.PacketNumber) {
++	b.sentPhases[uint64(pn)&bbrPhaseRingMask] = bbrSentPhase{
++		pn:    pn,
++		phase: b.currentFatePhase(),
++		valid: true,
++	}
++}
++
++func (b *bbrSender) recordFate(pn congestion.PacketNumber, bytes congestion.ByteCount, lost bool) {
++	slot := &b.sentPhases[uint64(pn)&bbrPhaseRingMask]
++	if !slot.valid || slot.pn != pn {
++		return
++	}
++	phase := slot.phase
++	slot.valid = false
++	if phase >= 2 {
++		return
++	}
++	if lost {
++		b.fate[phase].lost += float64(bytes)
++	} else {
++		b.fate[phase].delivered += float64(bytes)
++	}
++}
++
++func (b *bbrSender) foldFate() {
++	if d := b.fate[bbrFateDrain]; d.delivered+d.lost >= bbrFateMinBytes {
++		ld := d.lost / (d.delivered + d.lost)
++		if b.fateRuns == 0 {
++			b.lossDown = ld
++		} else {
++			b.lossDown += (ld - b.lossDown) / 4
++		}
++		b.fateRuns++
++		b.fate[bbrFateDrain] = bbrPhaseFate{}
++	}
++	if u := b.fate[bbrFateCruise]; u.delivered+u.lost >= bbrFateMinBytes {
++		lu := u.lost / (u.delivered + u.lost)
++		if b.cruiseRuns == 0 {
++			b.lossUp = lu
++		} else {
++			b.lossUp += (lu - b.lossUp) / 4
++		}
++		b.cruiseRuns++
++		b.fate[bbrFateCruise] = bbrPhaseFate{}
++	}
++	margin := max(0.02, b.lossDown/2)
++	b.fateCongested = b.cruiseRuns > 0 && b.fateRuns > 0 && b.lossUp > b.lossDown+margin
++}
++
++func (b *bbrSender) lossFactor() float64 {
++	if b.fateRuns < 1 || b.fateCongested || b.lossDown <= 0 {
++		return 1.0
++	}
++	p := min(b.lossDown, bbrMaxRandomLoss)
++	return 1.0 / (1.0 - p)
++}
++
++func (b *bbrSender) isConfirmedRandomLoss() bool {
++	return b.fateRuns > 0 && !b.fateCongested && b.lossDown > 0
++}
++
++// checkStartupQueue implements HyStart++-style conservative slow start:
++// a single round showing a standing queue drops pacingGain to a quarter of the
++// startup growth rate; bbrStartupQueueRounds consecutive inflated rounds end
++// startup cleanly without relying on random-loss-sensitive loss counts.
++func (b *bbrSender) checkStartupQueue() {
++	if b.mode != bbrModeStartup || b.isAtFullBandwidth || b.lastSampleIsAppLimited || b.minRtt == 0 || b.roundMinRtt == 0 {
++		return
++	}
++	limit := time.Duration(float64(b.minRtt)*bbrStartupQueueRTT) + 2*time.Millisecond
++	if b.roundMinRtt > limit {
++		b.startupInflatedRounds++
++	} else {
++		b.startupInflatedRounds = 0
++	}
++	switch {
++	case b.startupInflatedRounds >= bbrStartupQueueRounds:
++		b.isAtFullBandwidth = true
++	case b.startupInflatedRounds > 0:
++		b.pacingGain = 1.0 + (b.highGain-1.0)/4.0
++	default:
++		b.pacingGain = b.highGain
++	}
++}
++
+ // Tracks for how many round-trips the bandwidth has not increased
+ // significantly.
+ func (b *bbrSender) checkIfFullBandwidthReached(lastPacketSendState *sendTimeState) {
+@@ -904,6 +1063,10 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
+ 	if !b.isAtFullBandwidth {
+ 		return
+ 	}
++	if b.isConfirmedRandomLoss() {
++		b.recoveryState = bbrRecoveryStateNotInRecovery
++		return
++	}
+ 
+ 	// Exit recovery when there are no losses for a round.
+ 	if hasLosses {
+@@ -940,7 +1103,7 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
+ 		return
+ 	}
+ 
+-	targetRate := Bandwidth(b.pacingGain * float64(b.bandwidthEstimate()))
++	targetRate := Bandwidth(b.pacingGain * float64(b.bandwidthEstimate()) * b.lossFactor())
+ 	if b.isAtFullBandwidth {
+ 		b.pacingRate = targetRate
+ 		return
+@@ -980,7 +1143,7 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+ 		return
+ 	}
+ 
+-	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain)
++	targetWindow := b.getTargetCongestionWindow(b.congestionWindowGain * b.lossFactor())
+ 	if b.isAtFullBandwidth {
+ 		// Add the max recently measured ack aggregation to CWND.
+ 		targetWindow += b.sampler.MaxAckHeight()
+@@ -1002,6 +1165,10 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+ 		b.congestionWindow += bytesAcked
+ 	}
+ 
++	if !b.isAtFullBandwidth && !b.hasNoAppLimitedSample && b.congestionWindow < b.initialCongestionWindow {
++		b.congestionWindow = b.initialCongestionWindow
++	}
++
+ 	// Enforce the limits on the congestion window.
+ 	b.congestionWindow = max(b.congestionWindow, b.minCongestionWindow)
+ 	b.congestionWindow = min(b.congestionWindow, b.maxCongestionWindow)
+@@ -1046,14 +1213,20 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
  	}
  
  	inflightAtSend := lastPacketSendState.bytesInFlight
@@ -246,8 +530,116 @@ index 4185311..875fff0 100644
  }
  
  func (b *bbrSender) debugPrint(format string, a ...any) {
+diff --git a/core/internal/congestion/bbr/bbr_sender_test.go b/core/internal/congestion/bbr/bbr_sender_test.go
+index 5aff552..ca7956b 100644
+--- a/core/internal/congestion/bbr/bbr_sender_test.go
++++ b/core/internal/congestion/bbr/bbr_sender_test.go
+@@ -2,8 +2,10 @@ package bbr
+ 
+ import (
+ 	"testing"
++	"time"
+ 
+ 	"github.com/apernet/quic-go/congestion"
++	"github.com/apernet/quic-go/monotime"
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+@@ -128,3 +130,92 @@ func TestParseProfile(t *testing.T) {
+ 	_, err = ParseProfile("turbo")
+ 	require.EqualError(t, err, `unsupported BBR profile "turbo"`)
+ }
++
++type fakeBbrRTTStats struct {
++	min time.Duration
++}
++
++func (f *fakeBbrRTTStats) MinRTT() time.Duration               { return f.min }
++func (f *fakeBbrRTTStats) LatestRTT() time.Duration            { return f.min }
++func (f *fakeBbrRTTStats) SmoothedRTT() time.Duration          { return f.min }
++func (f *fakeBbrRTTStats) MeanDeviation() time.Duration        { return time.Millisecond }
++func (f *fakeBbrRTTStats) MaxAckDelay() time.Duration          { return 25 * time.Millisecond }
++func (f *fakeBbrRTTStats) PTO(bool) time.Duration              { return 200 * time.Millisecond }
++func (f *fakeBbrRTTStats) UpdateRTT(time.Duration, time.Duration) {}
++func (f *fakeBbrRTTStats) SetMaxAckDelay(time.Duration)        {}
++func (f *fakeBbrRTTStats) SetInitialRTT(time.Duration)         {}
++func (f *fakeBbrRTTStats) OnConnectionMigration()              {}
++func (f *fakeBbrRTTStats) ExpireSmoothedMetrics()              {}
++
++func TestBbrPhaseFateRandomLossVsCongestion(t *testing.T) {
++	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b.isAtFullBandwidth = true
++	b.mode = bbrModeProbeBw
++	b.minRtt = 50 * time.Millisecond
++	b.maxBandwidth.Update(10_000_000*BytesPerSecond, 1)
++
++	// 1. Drain phase sees ~10% random loss -> lossFactor compensates (~1.11x)
++	b.pacingGain = 0.75
++	pn := congestion.PacketNumber(1)
++	for i := 0; i < 60; i++ {
++		b.recordPacketPhase(pn)
++		b.recordFate(pn, 1200, i%10 == 0)
++		pn++
++	}
++	b.foldFate()
++	require.False(t, b.fateCongested)
++	require.InDelta(t, 1.0/0.9, b.lossFactor(), 0.02)
++
++	// 2. Cruise phase sees same ~10% random loss -> stays non-congested & compensates
++	b.pacingGain = 1.0
++	for i := 0; i < 60; i++ {
++		b.recordPacketPhase(pn)
++		b.recordFate(pn, 1200, i%10 == 0)
++		pn++
++	}
++	b.foldFate()
++	require.False(t, b.fateCongested)
++	require.Greater(t, b.lossFactor(), 1.08)
++
++	// 3. Cruise phase loss spikes to 25% across two 64KB batches -> EWMA crosses congestion threshold
++	for batch := 0; batch < 2; batch++ {
++		for i := 0; i < 60; i++ {
++			b.recordPacketPhase(pn)
++			b.recordFate(pn, 1200, i%4 == 0)
++			pn++
++		}
++		b.foldFate()
++	}
++	require.True(t, b.fateCongested)
++	require.Equal(t, 1.0, b.lossFactor())
++}
++
++func TestBbrStartupQueueExitAndProbeRttHalfBdp(t *testing.T) {
++	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 40 * time.Millisecond})
++	b.minRtt = 40 * time.Millisecond
++	b.minRttTimestamp = monotime.Now()
++	b.maxBandwidth.Update(10_000_000*BytesPerSecond, 1) // BDP = 400KB
++
++	// Half-BDP ProbeRTT window should be ~200KB, far above 4*1200
++	require.InDelta(t, 200_000, float64(b.probeRttCongestionWindow()), 1000)
++
++	// One inflated round enters CSS gain without exiting startup
++	b.roundMinRtt = 60 * time.Millisecond
++	b.checkStartupQueue()
++	require.False(t, b.isAtFullBandwidth)
++	require.Less(t, b.pacingGain, b.highGain)
++
++	// Noise subsides -> returns to full startup gain
++	b.roundMinRtt = 41 * time.Millisecond
++	b.checkStartupQueue()
++	require.Equal(t, b.highGain, b.pacingGain)
++
++	// 3 consecutive inflated rounds exit startup
++	for i := 0; i < bbrStartupQueueRounds; i++ {
++		b.roundMinRtt = 60 * time.Millisecond
++		b.checkStartupQueue()
++	}
++	require.True(t, b.isAtFullBandwidth)
++}
 diff --git a/core/internal/congestion/brutal/brutal.go b/core/internal/congestion/brutal/brutal.go
-index ec61bf1..bc290e9 100644
+index ec61bf1..0d40fa8 100644
 --- a/core/internal/congestion/brutal/brutal.go
 +++ b/core/internal/congestion/brutal/brutal.go
 @@ -2,6 +2,7 @@ package brutal
@@ -441,7 +833,8 @@ index ec61bf1..bc290e9 100644
 +				b.roundMinRTT = lr
 +			}
 +		}
-+	}
+ 	}
+-	b.updateAckRate(currentTimestamp)
 +
 +	if len(ackedPackets) > 0 {
 +		for _, p := range ackedPackets {
@@ -491,8 +884,7 @@ index ec61bf1..bc290e9 100644
 +				}
 +			}
 +		}
- 	}
--	b.updateAckRate(currentTimestamp)
++	}
 +
 +	if !b.lossAt.IsZero() {
 +		dt := eventTime.Sub(b.lossAt).Seconds()
@@ -591,7 +983,7 @@ index ec61bf1..bc290e9 100644
  
  func (b *BrutalSender) debugPrint(format string, a ...any) {
 diff --git a/core/internal/congestion/brutal/brutal_test.go b/core/internal/congestion/brutal/brutal_test.go
-index 2565beb..bac1ed1 100644
+index 2565beb..ee471c9 100644
 --- a/core/internal/congestion/brutal/brutal_test.go
 +++ b/core/internal/congestion/brutal/brutal_test.go
 @@ -8,38 +8,139 @@ import (
@@ -700,8 +1092,8 @@ index 2565beb..bac1ed1 100644
 +	bs.OnRetransmissionTimeout(true)
 +	if bs.ackRate != 1.0 || bs.lossLost != 0 {
 +		t.Fatalf("expected RTO to reset loss counters, got ackRate=%f lossLost=%f", bs.ackRate, bs.lossLost)
- 	}
- }
++	}
++}
 +
 +func TestBrutalMinRTTNoRatchetAndRoundBwEst(t *testing.T) {
 +	rtt := &fakeRTTStats{
@@ -763,14 +1155,123 @@ index 2565beb..bac1ed1 100644
 +	if bs.minRTT != 120*time.Millisecond || bs.queuedRounds != 0 {
 +		t.Fatalf("expected route-shift minRTT refresh to 120ms and queuedRounds=0, got minRTT=%v queuedRounds=%d",
 +			bs.minRTT, bs.queuedRounds)
-+	}
+ 	}
+ }
+diff --git a/extras/obfs/tsubasa_batch_linux.go b/extras/obfs/tsubasa_batch_linux.go
+new file mode 100644
+index 0000000..bf83c17
+--- /dev/null
++++ b/extras/obfs/tsubasa_batch_linux.go
+@@ -0,0 +1,81 @@
++//go:build linux
++
++package obfs
++
++import (
++	"net"
++	"sync"
++
++	"golang.org/x/net/ipv4"
++	"golang.org/x/net/ipv6"
++)
++
++type tsBatchTarget struct {
++	wire []byte
++	addr net.Addr
 +}
++
++type tsBatchWriter struct {
++	mu   sync.Mutex
++	v4   *ipv4.PacketConn
++	v6   *ipv6.PacketConn
++	msgs []ipv4.Message
++}
++
++func newTsBatchWriter(conn net.PacketConn) *tsBatchWriter {
++	udp, ok := conn.(*net.UDPConn)
++	if !ok {
++		return nil
++	}
++	la, _ := udp.LocalAddr().(*net.UDPAddr)
++	if la != nil && la.IP.To4() != nil {
++		return &tsBatchWriter{v4: ipv4.NewPacketConn(udp)}
++	}
++	return &tsBatchWriter{v6: ipv6.NewPacketConn(udp)}
++}
++
++// write sends multiple datagrams via sendmmsg and returns the number of items
++// successfully written from the front of items.
++func (b *tsBatchWriter) write(items []tsBatchTarget) int {
++	if b == nil || len(items) < 2 {
++		return 0
++	}
++	for _, it := range items {
++		if _, ok := it.addr.(*net.UDPAddr); !ok {
++			return 0
++		}
++	}
++
++	b.mu.Lock()
++	defer b.mu.Unlock()
++
++	b.msgs = b.msgs[:0]
++	for _, it := range items {
++		b.msgs = append(b.msgs, ipv4.Message{
++			Buffers: [][]byte{it.wire},
++			Addr:    it.addr,
++		})
++	}
++	sent := 0
++	ms := b.msgs
++	for len(ms) > 0 {
++		var (
++			n   int
++			err error
++		)
++		if b.v4 != nil {
++			n, err = b.v4.WriteBatch(ms, 0)
++		} else {
++			n, err = b.v6.WriteBatch(ms, 0)
++		}
++		if n > 0 {
++			sent += n
++			ms = ms[n:]
++		}
++		if err != nil || n <= 0 {
++			break
++		}
++	}
++	clear(b.msgs)
++	return sent
++}
+diff --git a/extras/obfs/tsubasa_batch_other.go b/extras/obfs/tsubasa_batch_other.go
+new file mode 100644
+index 0000000..b0b0d1a
+--- /dev/null
++++ b/extras/obfs/tsubasa_batch_other.go
+@@ -0,0 +1,16 @@
++//go:build !linux
++
++package obfs
++
++import "net"
++
++type tsBatchTarget struct {
++	wire []byte
++	addr net.Addr
++}
++
++type tsBatchWriter struct{}
++
++func newTsBatchWriter(conn net.PacketConn) *tsBatchWriter { return nil }
++
++func (b *tsBatchWriter) write(items []tsBatchTarget) int { return 0 }
 diff --git a/extras/obfs/tsubasa_conn.go b/extras/obfs/tsubasa_conn.go
 new file mode 100644
-index 0000000..ab614a2
+index 0000000..a472b6f
 --- /dev/null
 +++ b/extras/obfs/tsubasa_conn.go
-@@ -0,0 +1,1654 @@
+@@ -0,0 +1,1738 @@
 +package obfs
 +
 +import (
@@ -806,7 +1307,22 @@ index 0000000..ab614a2
 +	tsProbeRateBytesPerSec = 32 * 1024
 +	tsCalibInterval        = 3 * time.Minute
 +	tsCalibRetryInit       = 15 * time.Second
++	tsClientSocketBuffer   = 4 << 20
++	tsServerSocketBuffer   = 8 << 20
++	tsMinSocketBuffer      = 64 << 10
 +)
++
++// tsGrowSocketBuffer asks for target bytes and steps down by 3/4 on refusal so
++// BSD/macOS (which reject sizes over kern.ipc.maxsockbuf outright instead of
++// clamping) still land within a quarter of the kernel limit.
++func tsGrowSocketBuffer(set func(int) error, target int) int {
++	for n := target; n >= tsMinSocketBuffer; n = n / 4 * 3 {
++		if set(n) == nil {
++			return n
++		}
++	}
++	return 0
++}
 +
 +type TsubasaOptions struct {
 +	Password  string
@@ -946,7 +1462,7 @@ index 0000000..ab614a2
 +	sendPath [tsMaxPaths]tsPathSendState
 +	est      [tsMaxPaths]*tsPathEstimator
 +	active   atomic.Value // []uint8
-+	turn     atomic.Uint32
++	steady   atomic.Uint32
 +	multi    atomic.Bool
 +	lastEval time.Time
 +	lastData atomic.Int64
@@ -1039,12 +1555,30 @@ index 0000000..ab614a2
 +}
 +
 +func (s *tsSession) pickPath() uint8 {
-+	a := s.active.Load().([]uint8)
-+	if len(a) == 1 {
-+		return a[0]
++	return uint8(s.steady.Load())
++}
++
++// steadyLocked keeps the current steady path while it remains in the active
++// set (preventing QUIC packet reordering across paths of differing latency),
++// and switches to the lowest-loss (then lowest-RTT) active path once it leaves.
++func (s *tsSession) steadyLocked(cands []tsCandidate, active []uint8) {
++	if len(active) == 0 {
++		return
 +	}
-+	idx := int(s.turn.Add(1)) % len(a)
-+	return a[idx]
++	if tsIsActive(active, uint8(s.steady.Load())) {
++		return
++	}
++	best, found := active[0], false
++	var bc tsCandidate
++	for _, c := range cands {
++		if !tsIsActive(active, c.id) || !c.known {
++			continue
++		}
++		if !found || c.loss < bc.loss || (c.loss == bc.loss && c.rtt < bc.rtt) {
++			best, bc, found = c.id, c, true
++		}
++	}
++	s.steady.Store(uint32(best))
 +}
 +
 +func (s *tsSession) sealFrame(path uint8, ftype byte, body []byte, padToPlain int) []byte {
@@ -1210,6 +1744,7 @@ index 0000000..ab614a2
 +	}
 +	next := tsChoosePaths(cands, cur)
 +	s.active.Store(next)
++	s.steadyLocked(cands, next)
 +}
 +
 +func (s *tsSession) encodeAcks() []tsOutPacket {
@@ -1690,10 +2225,10 @@ index 0000000..ab614a2
 +	}
 +	for i, conn := range conns {
 +		if u, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
-+			_ = u.SetReadBuffer(2 * 1024 * 1024)
++			tsGrowSocketBuffer(u.SetReadBuffer, tsClientSocketBuffer)
 +		}
 +		if u, ok := conn.(interface{ SetWriteBuffer(int) error }); ok {
-+			_ = u.SetWriteBuffer(2 * 1024 * 1024)
++			tsGrowSocketBuffer(u.SetWriteBuffer, tsClientSocketBuffer)
 +		}
 +		go c.readLoop(uint8(i), conn)
 +	}
@@ -2189,6 +2724,7 @@ index 0000000..ab614a2
 +
 +type tsServerPacketConn struct {
 +	conn      net.PacketConn
++	batch     *tsBatchWriter
 +	crypto    *tsCrypto
 +	fecOn     bool
 +	fecGen    int
@@ -2217,13 +2753,14 @@ index 0000000..ab614a2
 +		return nil, err
 +	}
 +	if u, ok := conn.(interface{ SetReadBuffer(int) error }); ok {
-+		_ = u.SetReadBuffer(4 * 1024 * 1024)
++		tsGrowSocketBuffer(u.SetReadBuffer, tsServerSocketBuffer)
 +	}
 +	if u, ok := conn.(interface{ SetWriteBuffer(int) error }); ok {
-+		_ = u.SetWriteBuffer(4 * 1024 * 1024)
++		tsGrowSocketBuffer(u.SetWriteBuffer, tsServerSocketBuffer)
 +	}
 +	s := &tsServerPacketConn{
 +		conn:      conn,
++		batch:     newTsBatchWriter(conn),
 +		crypto:    cr,
 +		fecOn:     fecOn,
 +		fecGen:    fecGen,
@@ -2242,16 +2779,52 @@ index 0000000..ab614a2
 +	return s, nil
 +}
 +
-+func (s *tsServerPacketConn) sendSessionPath(sess *tsSession, path uint8, wire []byte) {
++func (s *tsServerPacketConn) resolveSessionAddr(sess *tsSession, path uint8) net.Addr {
 +	sess.addrMu.RLock()
 +	dst := sess.pathAddrs[path]
 +	if dst == nil {
 +		dst = sess.canonAddr
 +	}
 +	sess.addrMu.RUnlock()
-+	if dst != nil {
++	return dst
++}
++
++func (s *tsServerPacketConn) sendSessionPath(sess *tsSession, path uint8, wire []byte) {
++	if dst := s.resolveSessionAddr(sess, path); dst != nil {
 +		_, _ = s.conn.WriteTo(wire, dst)
 +	}
++}
++
++func (s *tsServerPacketConn) sendBatch(items []tsBatchTarget) {
++	if len(items) == 0 {
++		return
++	}
++	sent := 0
++	if len(items) >= 2 && s.batch != nil {
++		sent = s.batch.write(items)
++	}
++	for _, it := range items[sent:] {
++		_, _ = s.conn.WriteTo(it.wire, it.addr)
++	}
++}
++
++func (s *tsServerPacketConn) sendSessionPackets(sess *tsSession, pkts []tsOutPacket) {
++	if len(pkts) == 0 {
++		return
++	}
++	if len(pkts) == 1 || s.batch == nil {
++		for _, pkt := range pkts {
++			s.sendSessionPath(sess, pkt.path, pkt.wire)
++		}
++		return
++	}
++	items := make([]tsBatchTarget, 0, len(pkts))
++	for _, pkt := range pkts {
++		if dst := s.resolveSessionAddr(sess, pkt.path); dst != nil {
++			items = append(items, tsBatchTarget{wire: pkt.wire, addr: dst})
++		}
++	}
++	s.sendBatch(items)
 +}
 +
 +func (s *tsServerPacketConn) readLoop() {
@@ -2339,26 +2912,40 @@ index 0000000..ab614a2
 +		case <-s.closeCh:
 +			return
 +		case <-fecTick.C:
++			var batch []tsBatchTarget
 +			for _, sess := range snapshot() {
 +				for _, pkt := range sess.flushFEC() {
-+					s.sendSessionPath(sess, pkt.path, pkt.wire)
++					if dst := s.resolveSessionAddr(sess, pkt.path); dst != nil {
++						batch = append(batch, tsBatchTarget{wire: pkt.wire, addr: dst})
++					}
 +				}
 +				for _, p := range sess.pathProbes() {
-+					s.sendSessionPath(sess, p.path, p.wire)
++					if dst := s.resolveSessionAddr(sess, p.path); dst != nil {
++						batch = append(batch, tsBatchTarget{wire: p.wire, addr: dst})
++					}
 +				}
 +			}
++			s.sendBatch(batch)
 +		case <-ackTick.C:
++			var batch []tsBatchTarget
 +			for _, sess := range snapshot() {
 +				for _, a := range sess.encodeAcks() {
-+					s.sendSessionPath(sess, a.path, a.wire)
++					if dst := s.resolveSessionAddr(sess, a.path); dst != nil {
++						batch = append(batch, tsBatchTarget{wire: a.wire, addr: dst})
++					}
 +				}
 +			}
++			s.sendBatch(batch)
 +		case <-cfgTick.C:
++			var batch []tsBatchTarget
 +			for _, sess := range snapshot() {
 +				if pkt, ok := sess.encodeFecCfg(); ok {
-+					s.sendSessionPath(sess, pkt.path, pkt.wire)
++					if dst := s.resolveSessionAddr(sess, pkt.path); dst != nil {
++						batch = append(batch, tsBatchTarget{wire: pkt.wire, addr: dst})
++					}
 +				}
 +			}
++			s.sendBatch(batch)
 +		case <-gcTick.C:
 +			cutoff := time.Now().Add(-5 * time.Minute).UnixNano()
 +			s.mu.Lock()
@@ -2398,9 +2985,7 @@ index 0000000..ab614a2
 +		return len(p), nil
 +	}
 +	pkts := sess.sealDataAndFEC(p)
-+	for _, pkt := range pkts {
-+		s.sendSessionPath(sess, pkt.path, pkt.wire)
-+	}
++	s.sendSessionPackets(sess, pkts)
 +	return len(p), nil
 +}
 +
@@ -2427,10 +3012,10 @@ index 0000000..ab614a2
 +}
 diff --git a/extras/obfs/tsubasa_fec.go b/extras/obfs/tsubasa_fec.go
 new file mode 100644
-index 0000000..ca2cec2
+index 0000000..1b29980
 --- /dev/null
 +++ b/extras/obfs/tsubasa_fec.go
-@@ -0,0 +1,598 @@
+@@ -0,0 +1,612 @@
 +package obfs
 +
 +import (
@@ -2511,18 +3096,32 @@ index 0000000..ca2cec2
 +	}
 +}
 +
++func repairSeed(gen uint32, r int) uint32 {
++	z := uint64(gen)<<32 | uint64(uint32(r))
++	z = (z ^ z>>33) * 0xff51afd7ed558ccd
++	z = (z ^ z>>33) * 0xc4ceb9fe1a85ec53
++	z ^= z >> 33
++	return uint32(z)
++}
++
++// genCoeffs derives k non-zero GF(256) coefficients via splitmix64, avoiding
++// the GF(2)-linearity of xorshift so large repair sets stay linearly independent.
 +func genCoeffs(seed uint32, k int) []byte {
-+	s := (uint64(seed) << 1) | 1
++	x := uint64(seed) * 0x9e3779b97f4a7c15
 +	out := make([]byte, k)
-+	for i := 0; i < k; i++ {
-+		s ^= s << 13
-+		s ^= s >> 7
-+		s ^= s << 17
-+		c := byte(s)
-+		if c == 0 {
-+			c = 1
++	for i := 0; i < k; i += 8 {
++		x += 0x9e3779b97f4a7c15
++		z := x
++		z = (z ^ z>>30) * 0xbf58476d1ce4e5b9
++		z = (z ^ z>>27) * 0x94d049bb133111eb
++		z ^= z >> 31
++		for j := 0; j < 8 && i+j < k; j++ {
++			c := byte(z >> (8 * j))
++			if c == 0 {
++				c = 1
++			}
++			out[i+j] = c
 +		}
-+		out[i] = c
 +	}
 +	return out
 +}
@@ -2635,7 +3234,7 @@ index 0000000..ca2cec2
 +	if n > 0 {
 +		tmp := make([]byte, E)
 +		for r := 0; r < n; r++ {
-+			seed := e.gen*2654435761 + uint32(r)*40503 + 1
++			seed := repairSeed(e.gen, r)
 +			c := make([]byte, E)
 +			coeffs := genCoeffs(seed, k)
 +			for i, s := range e.cur {
@@ -3031,7 +3630,7 @@ index 0000000..ca2cec2
 +}
 diff --git a/extras/obfs/tsubasa_proto.go b/extras/obfs/tsubasa_proto.go
 new file mode 100644
-index 0000000..8bdc6f6
+index 0000000..0817879
 --- /dev/null
 +++ b/extras/obfs/tsubasa_proto.go
 @@ -0,0 +1,543 @@
@@ -3580,10 +4179,10 @@ index 0000000..8bdc6f6
 +}
 diff --git a/extras/obfs/tsubasa_test.go b/extras/obfs/tsubasa_test.go
 new file mode 100644
-index 0000000..b5af68f
+index 0000000..d9a04fe
 --- /dev/null
 +++ b/extras/obfs/tsubasa_test.go
-@@ -0,0 +1,396 @@
+@@ -0,0 +1,484 @@
 +package obfs
 +
 +import (
@@ -3979,6 +4578,94 @@ index 0000000..b5af68f
 +	}
 +	w, mw := tc.sess.getWindow()
 +	t.Fatalf("expected low-PMTU calibration to converge to maxWire ~1250 with inactive window, got win=%+v maxWire=%d", w, mw)
++}
++
++func TestTsubasaFECFullRankHighLoss(t *testing.T) {
++	rng := rand.New(rand.NewSource(7))
++	for _, lostCount := range []int{1, 8, 24, 48} {
++		const k, trials = 64, 50
++		ok := 0
++		for trial := 0; trial < trials; trial++ {
++			src := make([][]byte, k)
++			for i := range src {
++				src[i] = make([]byte, 80+rng.Intn(200))
++				for j := range src[i] {
++					src[i][j] = byte(rng.Intn(256))
++				}
++			}
++			enc := newFecEncoder()
++			for _, s := range src {
++				enc.addSource(s)
++			}
++			metas, coded := enc.seal(lostCount)
++			gone := make(map[int]bool, lostCount)
++			for _, idx := range rng.Perm(k)[:lostCount] {
++				gone[idx] = true
++			}
++			dec := newFecDecoder(4)
++			for i, s := range src {
++				if !gone[i] {
++					dec.addSource(0, i, s)
++				}
++			}
++			rebuilt := 0
++			for r := range metas {
++				for _, rec := range dec.addRepair(metas[r], coded[r]) {
++					if rec.Reconstructed && bytes.Equal(rec.Payload, src[rec.Idx]) {
++						rebuilt++
++					}
++				}
++			}
++			if rebuilt == lostCount {
++				ok++
++			}
++		}
++		if ok < trials*96/100 {
++			t.Fatalf("lost=%d of %d: decoded only %d/%d from exact repair count", lostCount, k, ok, trials)
++		}
++	}
++}
++
++func TestTsubasaSteadyPathSelection(t *testing.T) {
++	cr, err := newTsCrypto("steady-pass")
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := newTsSession(1, true, cr, false, 8, 1, 0.001, tsWindow{}, 1452)
++	cands := []tsCandidate{
++		{id: 0, loss: 0.05, n: 200, known: true, rtt: 230 * time.Millisecond},
++		{id: 1, loss: 0.02, n: 200, known: true, rtt: 235 * time.Millisecond},
++		{id: 2, loss: 0.02, n: 200, known: true, rtt: 221 * time.Millisecond},
++	}
++	// Path 0 leaves active set -> switches to best active path (id=2: lowest loss, then lowest RTT).
++	s.steadyLocked(cands, []uint8{1, 2})
++	if got := s.pickPath(); got != 2 {
++		t.Fatalf("steady path = %d, want 2", got)
++	}
++	// Path 1 improves slightly while path 2 stays active -> steady stays pinned to 2 to avoid reordering.
++	cands[1].loss = 0.015
++	s.steadyLocked(cands, []uint8{1, 2})
++	if got := s.pickPath(); got != 2 {
++		t.Fatalf("steady path moved to %d while 2 was still active", got)
++	}
++	// Path 2 leaves active set -> switches to 1.
++	s.steadyLocked(cands, []uint8{0, 1})
++	if got := s.pickPath(); got != 1 {
++		t.Fatalf("steady path = %d, want 1", got)
++	}
++}
++
++func TestTsubasaGrowSocketBuffer(t *testing.T) {
++	const limit = 1 << 20 // 1 MiB simulated kernel cap
++	got := tsGrowSocketBuffer(func(n int) error {
++		if n > limit {
++			return errors.New("ENOBUFS")
++		}
++		return nil
++	}, 8<<20)
++	if got < limit*3/4 || got > limit {
++		t.Fatalf("tsGrowSocketBuffer landed at %d, want in [%d, %d]", got, limit*3/4, limit)
++	}
 +}
 -- 
 2.55.0.windows.5
