@@ -1,4 +1,4 @@
-From 46b2477d7e69ae649731c36e6bfc4537d5eca77e Mon Sep 17 00:00:00 2001
+From 479c6eaf552c2e23657dec41e134d661d566562a Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:06:36 +0800
 Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
@@ -2609,7 +2609,7 @@ index 0000000..b0b0d1a
 +func (b *tsBatchWriter) write(items []tsBatchTarget) int { return 0 }
 diff --git a/extras/obfs/tsubasa_conn.go b/extras/obfs/tsubasa_conn.go
 new file mode 100644
-index 0000000..c83e7fe
+index 0000000..8a5df9f
 --- /dev/null
 +++ b/extras/obfs/tsubasa_conn.go
 @@ -0,0 +1,3630 @@
@@ -4612,7 +4612,7 @@ index 0000000..c83e7fe
 +		go c.calibrateLoop()
 +	}
 +	if c.dialPath != nil {
-+		go c.exploreLoop()
++		go c.exploreLoop(tsExploreFirst, tsExploreMost, tsExploreEvery, tsExploreSettle, tsExploreTryFor)
 +	}
 +	return c, nil
 +}
@@ -4943,8 +4943,8 @@ index 0000000..c83e7fe
 +	return nil
 +}
 +
-+func (c *tsClientPacketConn) exploreLoop() {
-+	tick := time.NewTicker(tsExploreEvery)
++func (c *tsClientPacketConn) exploreLoop(exploreFirst, exploreMost, exploreEvery, exploreSettle, exploreTryFor time.Duration) {
++	tick := time.NewTicker(exploreEvery)
 +	defer tick.Stop()
 +
 +	asked := 0
@@ -4960,9 +4960,9 @@ index 0000000..c83e7fe
 +		deadSet = make(map[uint16]bool)
 +	)
 +	waitDur := func() time.Duration {
-+		d := time.Duration(draws+1) * tsExploreFirst
-+		if d > tsExploreMost {
-+			d = tsExploreMost
++		d := time.Duration(draws+1) * exploreFirst
++		if d > exploreMost {
++			d = exploreMost
 +		}
 +		return d
 +	}
@@ -5002,7 +5002,7 @@ index 0000000..c83e7fe
 +			continue
 +		}
 +		if !seen.IsZero() {
-+			if gap := now.Sub(seen); gap > 3*tsExploreEvery {
++			if gap := now.Sub(seen); gap > 3*exploreEvery {
 +				next = next.Add(gap)
 +				began = began.Add(gap)
 +				if !judged.IsZero() {
@@ -5131,9 +5131,9 @@ index 0000000..c83e7fe
 +				next = now.Add(waitDur())
 +			case st.judged && st.inJudged && judged.IsZero():
 +				judged = now
-+			case !judged.IsZero() && now.Sub(judged) >= tsExploreSettle && now.Sub(began) <= tsExploreTryFor && st.inKnown &&
++			case !judged.IsZero() && now.Sub(judged) >= exploreSettle && now.Sub(began) <= exploreTryFor && st.inKnown &&
 +				(backOn == 0 || tsLessLoss(st.lossIn, st.inOn, back, backOn)):
-+			case (!judged.IsZero() && now.Sub(judged) >= tsExploreSettle) || now.Sub(began) > tsExploreTryFor:
++			case (!judged.IsZero() && now.Sub(judged) >= exploreSettle) || now.Sub(began) > exploreTryFor:
 +				trial = 0
 +				next = now.Add(waitDur())
 +			}
