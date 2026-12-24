@@ -1,34 +1,37 @@
-From 1083fb3f8cedae2bf20f1753c653c6cf3b046018 Mon Sep 17 00:00:00 2001
+From dfe6ae5d3485b82d8a8a8788f406d670fab8db14 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:06:36 +0800
 Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
 
 ---
- app/cmd/client.go                             |  102 +-
+ app/cmd/client.go                             |  105 +-
  app/cmd/client_test.go                        |   49 +
  app/cmd/client_test.yaml                      |   10 +
- app/cmd/server.go                             |   50 +-
+ app/cmd/server.go                             |   52 +-
  app/cmd/server_test.go                        |   11 +
  app/cmd/server_test.yaml                      |   10 +
- core/internal/congestion/bbr/bbr_sender.go    |  687 +++-
- .../congestion/bbr/bbr_sender_test.go         |  453 ++
+ core/internal/congestion/bbr/bbr_sender.go    |  801 +++-
+ .../congestion/bbr/bbr_sender_test.go         |  539 +++
+ core/internal/congestion/bbr/chance.go        |   75 +
  core/internal/congestion/bbr/path_memory.go   |  178 +
  core/internal/congestion/brutal/brutal.go     |  247 +-
  .../internal/congestion/brutal/brutal_test.go |  163 +-
  core/internal/congestion/utils.go             |    6 +-
- extras/obfs/tsubasa_batch_linux.go            |   81 +
- extras/obfs/tsubasa_batch_other.go            |   16 +
- extras/obfs/tsubasa_conn.go                   | 3630 +++++++++++++++++
- extras/obfs/tsubasa_fec.go                    |  960 +++++
- extras/obfs/tsubasa_fec_kernel.go             |   43 +
- extras/obfs/tsubasa_fec_kernel_amd64.go       |   91 +
- extras/obfs/tsubasa_fec_kernel_amd64.s        |  176 +
- extras/obfs/tsubasa_fec_kernel_arm64.go       |   40 +
- extras/obfs/tsubasa_fec_kernel_arm64.s        |   69 +
+ extras/obfs/tsubasa_batch_linux.go            |  124 +
+ extras/obfs/tsubasa_batch_other.go            |   24 +
+ extras/obfs/tsubasa_conn.go                   | 3936 +++++++++++++++++
+ extras/obfs/tsubasa_fec.go                    | 1032 +++++
+ extras/obfs/tsubasa_fec_kernel.go             |   44 +
+ extras/obfs/tsubasa_fec_kernel_amd64.go       |  112 +
+ extras/obfs/tsubasa_fec_kernel_amd64.s        |  249 ++
+ extras/obfs/tsubasa_fec_kernel_arm64.go       |   42 +
+ extras/obfs/tsubasa_fec_kernel_arm64.s        |  150 +
  extras/obfs/tsubasa_fec_kernel_other.go       |    5 +
- extras/obfs/tsubasa_proto.go                  | 1239 ++++++
- extras/obfs/tsubasa_test.go                   | 2260 ++++++++++
- 24 files changed, 10437 insertions(+), 139 deletions(-)
+ extras/obfs/tsubasa_fec_kernel_ssse3_amd64.s  |   76 +
+ extras/obfs/tsubasa_proto.go                  | 1339 ++++++
+ extras/obfs/tsubasa_test.go                   | 2569 +++++++++++
+ 26 files changed, 11808 insertions(+), 140 deletions(-)
+ create mode 100644 core/internal/congestion/bbr/chance.go
  create mode 100644 core/internal/congestion/bbr/path_memory.go
  create mode 100644 extras/obfs/tsubasa_batch_linux.go
  create mode 100644 extras/obfs/tsubasa_batch_other.go
@@ -40,11 +43,12 @@ Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
  create mode 100644 extras/obfs/tsubasa_fec_kernel_arm64.go
  create mode 100644 extras/obfs/tsubasa_fec_kernel_arm64.s
  create mode 100644 extras/obfs/tsubasa_fec_kernel_other.go
+ create mode 100644 extras/obfs/tsubasa_fec_kernel_ssse3_amd64.s
  create mode 100644 extras/obfs/tsubasa_proto.go
  create mode 100644 extras/obfs/tsubasa_test.go
 
 diff --git a/app/cmd/client.go b/app/cmd/client.go
-index f07164a..90ecbab 100644
+index f07164a..9b03746 100644
 --- a/app/cmd/client.go
 +++ b/app/cmd/client.go
 @@ -145,10 +145,24 @@ type clientConfigObfsGecko struct {
@@ -298,7 +302,7 @@ index 5f97de8..106f515 100644
  tls:
    sni: another.example.com
 diff --git a/app/cmd/server.go b/app/cmd/server.go
-index 7f64259..0d80ecf 100644
+index 7f64259..76c6fdd 100644
 --- a/app/cmd/server.go
 +++ b/app/cmd/server.go
 @@ -115,10 +115,24 @@ type serverConfigObfsGecko struct {
@@ -443,7 +447,7 @@ index c97eb84..caa6ba9 100644
  tls:
    cert: some.crt
 diff --git a/core/internal/congestion/bbr/bbr_sender.go b/core/internal/congestion/bbr/bbr_sender.go
-index 4185311..5b8bcb4 100644
+index 4185311..c792082 100644
 --- a/core/internal/congestion/bbr/bbr_sender.go
 +++ b/core/internal/congestion/bbr/bbr_sender.go
 @@ -2,6 +2,7 @@ package bbr
@@ -518,7 +522,7 @@ index 4185311..5b8bcb4 100644
  type bbrMode int
  
  const (
-@@ -313,6 +369,62 @@ type bbrSender struct {
+@@ -313,6 +369,68 @@ type bbrSender struct {
  	// Recorded on packet sent. equivalent |unacked_packets_->bytes_in_flight()|
  	bytesInFlight congestion.ByteCount
  
@@ -547,6 +551,11 @@ index 4185311..5b8bcb4 100644
 +	lastRoundBW       float64
 +	prevRoundBW       float64
 +	overrunLossRounds int
++	lastRoundFate     bbrPhaseFate
++	topRoundFate      bbrPhaseFate
++	startTotalFate    bbrPhaseFate
++	startupTopOpen    bool
++	startupDrained    bool
 +
 +	// ProbeBW policer knee tracking.
 +	knee       Bandwidth
@@ -577,11 +586,12 @@ index 4185311..5b8bcb4 100644
 +	crMaxRTT           time.Duration
 +	crCeiling          Bandwidth
 +	crOutcome          string
++	crSeeded           bool
 +
  	debug bool
  }
  
-@@ -457,6 +569,10 @@ func (b *bbrSender) OnPacketSent(
+@@ -457,6 +575,10 @@ func (b *bbrSender) OnPacketSent(
  		b.exitingQuiescence = true
  	}
  
@@ -592,7 +602,7 @@ index 4185311..5b8bcb4 100644
  	b.sampler.OnPacketSent(sentTime, packetNumber, bytes, bytesInFlight, isRetransmittable)
  }
  
-@@ -482,7 +598,12 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
+@@ -482,7 +604,12 @@ func (b *bbrSender) OnPacketLost(number congestion.PacketNumber, lostBytes, prio
  
  // OnRetransmissionTimeout implements the SendAlgorithm interface.
  func (b *bbrSender) OnRetransmissionTimeout(packetsRetransmitted bool) {
@@ -606,7 +616,7 @@ index 4185311..5b8bcb4 100644
  }
  
  // SetMaxDatagramSize implements the SendAlgorithm interface.
-@@ -549,14 +670,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -549,14 +676,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  
  	b.maybeAppLimited(priorInFlight)
  
@@ -630,7 +640,7 @@ index 4185311..5b8bcb4 100644
  
  	if len(ackedPackets) != 0 {
  		lastAckedPacket := ackedPackets[len(ackedPackets)-1].PacketNumber
-@@ -576,12 +705,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -576,12 +711,22 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  	// change.
  	if totalBytesAckedBefore != b.sampler.TotalBytesAcked() {
  		if !sample.sampleIsAppLimited || sample.sampleMaxBandwidth > b.maxBandwidth.GetBest() {
@@ -654,7 +664,7 @@ index 4185311..5b8bcb4 100644
  	}
  	bytesLost = b.sampler.TotalBytesLost() - totalBytesLostBefore
  
-@@ -599,10 +738,18 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -599,10 +744,18 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  	}
  
  	// Handle logic specific to STARTUP and DRAIN modes.
@@ -675,7 +685,7 @@ index 4185311..5b8bcb4 100644
  	b.maybeExitStartupOrDrain(eventTime)
  
  	// Handle logic specific to PROBE_RTT.
-@@ -616,6 +763,7 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
+@@ -616,6 +769,7 @@ func (b *bbrSender) OnCongestionEventEx(priorInFlight congestion.ByteCount, even
  	b.calculatePacingRate(bytesLost)
  	b.calculateCongestionWindow(bytesAcked, excessAcked)
  	b.calculateRecoveryWindow(bytesAcked, bytesLost)
@@ -683,7 +693,7 @@ index 4185311..5b8bcb4 100644
  
  	// Cleanup internal state.
  	// This is where we clean up obsolete (acked or lost) packets from the bandwidth sampler.
-@@ -701,17 +849,28 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
+@@ -701,17 +855,28 @@ func (b *bbrSender) getTargetCongestionWindow(gain float64) congestion.ByteCount
  	return max(congestionWindow, b.minCongestionWindow)
  }
  
@@ -715,16 +725,18 @@ index 4185311..5b8bcb4 100644
  	}
  
  	return minRttExpired
-@@ -723,6 +882,8 @@ func (b *bbrSender) enterStartupMode(now monotime.Time) {
+@@ -723,6 +888,10 @@ func (b *bbrSender) enterStartupMode(now monotime.Time) {
  	// b.maybeTraceStateChange(logging.CongestionStateStartup)
  	b.pacingGain = b.highGain
  	b.congestionWindowGain = b.highCwndGain
 +	b.roundMinRtt = 0
 +	b.startupInflatedRounds = 0
++	b.startupTopOpen = false
++	b.startupDrained = false
  
  	if b.debug {
  		b.debugPrint("Phase: STARTUP")
-@@ -735,13 +896,10 @@ func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
+@@ -735,13 +904,10 @@ func (b *bbrSender) enterProbeBandwidthMode(now monotime.Time) {
  	// b.maybeTraceStateChange(logging.CongestionStateProbeBw)
  	b.congestionWindowGain = b.congestionWindowGainConstant
  
@@ -742,7 +754,7 @@ index 4185311..5b8bcb4 100644
  
  	b.lastCycleStart = now
  	b.pacingGain = pacingGain[b.cycleCurrentOffset]
-@@ -784,23 +942,476 @@ func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight conges
+@@ -784,23 +950,573 @@ func (b *bbrSender) updateGainCyclePhase(now monotime.Time, priorInFlight conges
  	}
  
  	if shouldAdvanceGainCycling {
@@ -838,16 +850,11 @@ index 4185311..5b8bcb4 100644
 +	}
 +	switch {
 +	case over && (none || b.kneeRaised):
-+		b.knee = deliveredBW
-+		b.maxBandwidth.Reset(b.knee, b.roundTripCount)
 +		if b.kneeRaised {
 +			b.kneeWait = min(2*max(b.kneeWait, 1), 64)
 +		}
 +		b.kneeRaised = false
-+		b.kneeStep = 1.0 / 32.0
-+		b.kneeClean = 0
-+		b.fruitless = 0
-+		resetSum()
++		b.setKnee(deliveredBW)
 +	case over:
 +	case b.knee > 0 && (room || b.kneeRaised):
 +		b.fruitless = 0
@@ -880,8 +887,86 @@ index 4185311..5b8bcb4 100644
 +	}
 +}
 +
++func (b *bbrSender) setKnee(v Bandwidth) {
++	b.knee = v
++	b.maxBandwidth.Reset(v, b.roundTripCount)
++	b.kneeStep = 1.0 / 32.0
++	b.kneeClean = 0
++	b.fruitless = 0
++	b.sum = [3]bbrPhaseFate{}
++	b.sumCruise = 0
++	b.kneeSince = b.cycles + 1
++}
++
++func (b *bbrSender) pastLine(f bbrPhaseFate) bool {
++	if b.fateRuns == 0 || b.fateCongested || b.maxDatagramSize <= 0 {
++		return f.lost > f.delivered
++	}
++	n := int((f.delivered+f.lost)/float64(b.maxDatagramSize) + 0.5)
++	k := int(f.lost/float64(b.maxDatagramSize) + 0.5)
++	edge := 1.0 / float64(n+2)
++	q := b.lossDown
++	if q < edge {
++		q = edge
++	} else if q > 1.0-edge {
++		q = 1.0 - edge
++	}
++	return bbrTooMany(n, k, q)
++}
++
++func (b *bbrSender) againOnLine(now monotime.Time, d bbrPhaseFate) {
++	if b.mode != bbrModeDrain || b.maxDatagramSize <= 0 {
++		return
++	}
++	count := func(f bbrPhaseFate) (n, k int) {
++		return int((f.delivered+f.lost)/float64(b.maxDatagramSize) + 0.5), int(f.lost/float64(b.maxDatagramSize) + 0.5)
++	}
++	n, lost := count(d)
++	tn, tk := count(b.topRoundFate)
++	en, ek := count(bbrPhaseFate{
++		delivered: b.startTotalFate.delivered - b.topRoundFate.delivered,
++		lost:      b.startTotalFate.lost - b.topRoundFate.lost,
++	})
++	switch {
++	case bbrMoreThan(tn, tk, n, lost) < bbrLossAlarm || bbrMoreThan(tn, tk, en, ek) < bbrLossAlarm:
++		if v := b.bandwidthEstimate(); v > 0 && bdpFromRttAndBandwidth(b.getMinRtt(), v)*3/4 >= bbrKneePackets*b.maxDatagramSize {
++			b.setKnee(v)
++		}
++	case lost > 0:
++		tot := tn + en + n
++		if tot > 0 {
++			p := float64(tk+ek+lost) / float64(tot)
++			if p > bbrMaxRandomLoss {
++				p = bbrMaxRandomLoss
++			}
++			if p < bbrMinRandomLoss {
++				p = 0
++			}
++			b.lossDown = p
++		}
++		b.isAtFullBandwidth = false
++		b.bandwidthAtLastRound = 0
++		b.roundsWithoutBandwidthGain = 0
++		b.overrunLossRounds = 0
++		b.startupInflatedRounds = 0
++		b.lastRoundFate = bbrPhaseFate{}
++		b.topRoundFate = bbrPhaseFate{}
++		b.startTotalFate = bbrPhaseFate{}
++		b.enterStartupMode(now)
++	}
++}
++
 +func (b *bbrSender) foldRoundFate(now monotime.Time) {
 +	f := b.roundFate
++	if b.mode == bbrModeStartup {
++		b.topRoundFate = bbrPhaseFate{
++			delivered: b.lastRoundFate.delivered + f.delivered,
++			lost:      b.lastRoundFate.lost + f.lost,
++		}
++		b.lastRoundFate = f
++		b.startTotalFate.delivered += f.delivered
++		b.startTotalFate.lost += f.lost
++	}
 +	b.prevRoundBW = b.lastRoundBW
 +	b.lastRoundBW = 0
 +	if !b.roundStartAt.IsZero() {
@@ -889,7 +974,7 @@ index 4185311..5b8bcb4 100644
 +			b.lastRoundBW = f.delivered / dur.Seconds()
 +		}
 +	}
-+	if b.maxDatagramSize > 0 && f.delivered+f.lost >= float64(bbrLossRoundPackets*b.maxDatagramSize) && f.lost > f.delivered {
++	if b.maxDatagramSize > 0 && f.delivered+f.lost >= float64(bbrLossRoundPackets*b.maxDatagramSize) && b.pastLine(f) {
 +		b.overrunLossRounds++
 +	} else {
 +		b.overrunLossRounds = 0
@@ -933,9 +1018,14 @@ index 4185311..5b8bcb4 100644
 +		return bbrFateCareful
 +	}
 +	switch {
-+	case b.sampler.IsAppLimited():
-+		return bbrFateDrain
++	case b.mode == bbrModeStartup:
++		return bbrFateUncounted
 +	case b.mode == bbrModeDrain:
++		if b.startupDrained {
++			return bbrFateDrain
++		}
++		return bbrFateUncounted
++	case b.sampler.IsAppLimited() && b.pacingGain <= 1.0:
 +		return bbrFateDrain
 +	case b.mode != bbrModeProbeBw:
 +		return bbrFateUncounted
@@ -1033,9 +1123,11 @@ index 4185311..5b8bcb4 100644
 +			return
 +		}
 +		b.maxBandwidth.Update(jumpBW, b.roundTripCount)
++		b.crSeeded = false
 +		if b.crHint.Loss > 0 && b.fateRuns == 0 {
 +			b.lossDown = min(b.crHint.Loss, bbrMaxRandomLoss)
 +			b.fateRuns = 1
++			b.crSeeded = true
 +		}
 +		factor := b.lossFactor()
 +		b.pacingGain = 1.0
@@ -1058,12 +1150,7 @@ index 4185311..5b8bcb4 100644
 +			return
 +		}
 +		if b.crSent <= 0 {
-+			if b.mode == bbrModeStartup {
-+				b.pacingGain = b.highGain
-+				b.congestionWindowGain = b.highCwndGain
-+			}
-+			b.crState = crStateDone
-+			b.crOutcome = "validated"
++			b.retreatCarefulResumeEmpty(now)
 +			return
 +		}
 +		b.crState = crStateValidating
@@ -1076,18 +1163,14 @@ index 4185311..5b8bcb4 100644
 +			return
 +		}
 +		if total <= 0 {
-+			if b.mode == bbrModeStartup {
-+				b.pacingGain = b.highGain
-+				b.congestionWindowGain = b.highCwndGain
-+			}
-+			b.crState = crStateDone
-+			b.crOutcome = "validated"
++			b.retreatCarefulResumeEmpty(now)
 +			return
 +		}
 +		loss := b.crFate.lost / total
 +		queue := b.minRtt > 0 && b.crMaxRTT > time.Duration(float64(b.minRtt)*crQueueRTT)+10*time.Millisecond
 +		usual := max(b.crHint.Loss, b.crHint.Seen)
 +		excessLoss := loss > usual+max(crExcessLoss, usual/2)
++		b.crSeeded = false
 +		if queue || excessLoss {
 +			dur := max(now.Sub(b.crJumpedAt), b.minRtt)
 +			retreatBW := BandwidthFromDelta(congestion.ByteCount(crRetreatShare*b.crFate.delivered), dur)
@@ -1146,8 +1229,30 @@ index 4185311..5b8bcb4 100644
 +	b.lastMemSave = now
 +}
 +
++func (b *bbrSender) retreatCarefulResumeEmpty(now monotime.Time) {
++	if b.crSeeded && b.fateRuns == 1 {
++		b.lossDown = 0
++		b.fateRuns = 0
++		b.crSeeded = false
++	}
++	b.maxBandwidth.Reset(0, b.roundTripCount)
++	b.pacingRate = 0
++	b.congestionWindow = b.initialCongestionWindow
++	b.isAtFullBandwidth = false
++	b.roundsWithoutBandwidthGain = 0
++	b.bandwidthAtLastRound = 0
++	b.crCeiling = 0
++	b.enterStartupMode(now)
++	b.crState = crStateDone
++	b.crOutcome = "not_used"
++}
++
 +func (b *bbrSender) foldFate() {
-+	if d := b.fate[bbrFateDrain]; d.delivered+d.lost >= bbrFateMinBytes {
++	need := float64(bbrFateMinBytes)
++	if b.fateRuns == 0 && b.maxDatagramSize > 0 {
++		need = float64(bbrLossRoundPackets * b.maxDatagramSize)
++	}
++	if d := b.fate[bbrFateDrain]; d.delivered+d.lost >= need {
 +		ld := d.lost / (d.delivered + d.lost)
 +		if b.fateRuns == 0 {
 +			b.lossDown = ld
@@ -1159,6 +1264,10 @@ index 4185311..5b8bcb4 100644
 +		}
 +		b.fateRuns++
 +		b.fate[bbrFateDrain] = bbrPhaseFate{}
++		if b.startupTopOpen {
++			b.startupTopOpen = false
++			b.againOnLine(b.roundStartAt, d)
++		}
 +	}
 +	if u := b.fate[bbrFateCruise]; u.delivered+u.lost >= bbrFateMinBytes {
 +		lu := u.lost / (u.delivered + u.lost)
@@ -1223,16 +1332,30 @@ index 4185311..5b8bcb4 100644
  		return
  	}
  
-@@ -841,7 +1452,7 @@ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
+@@ -836,13 +1552,20 @@ func (b *bbrSender) maybeExitStartupOrDrain(now monotime.Time) {
+ 		// b.maybeTraceStateChange(logging.CongestionStateDrain)
+ 		b.pacingGain = b.drainGain
+ 		b.congestionWindowGain = b.highCwndGain
++		b.startupDrained = false
++		b.startupTopOpen = b.fateRuns == 0 && b.topRoundFate.lost > 0 && b.startupInflatedRounds == 0 && b.crCeiling == 0 && b.crState != crStateUnvalidated && b.crState != crStateValidating
+ 
+ 		if b.debug {
  			b.debugPrint("Phase: DRAIN")
  		}
  	}
 -	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(1) {
+-		b.enterProbeBandwidthMode(now)
 +	if b.mode == bbrModeDrain && b.bytesInFlight <= b.getTargetCongestionWindow(b.lossFactor()) {
- 		b.enterProbeBandwidthMode(now)
++		b.startupDrained = true
++		if b.startupTopOpen {
++			b.pacingGain = pacingGain[1]
++		} else {
++			b.enterProbeBandwidthMode(now)
++		}
  	}
  }
-@@ -852,6 +1463,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
+ 
+@@ -852,6 +1575,7 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
  		b.mode = bbrModeProbeRtt
  		// b.maybeTraceStateChange(logging.CongestionStateProbRtt)
  		b.pacingGain = 1.0
@@ -1240,7 +1363,7 @@ index 4185311..5b8bcb4 100644
  		// Do not decide on the time to exit PROBE_RTT until the |bytes_in_flight|
  		// is at the target small value.
  		b.exitProbeRttAt = 0
-@@ -881,6 +1493,9 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
+@@ -881,6 +1605,9 @@ func (b *bbrSender) maybeEnterOrExitProbeRtt(now monotime.Time, isRoundStart, mi
  				b.probeRttRoundPassed = true
  			}
  			if now.Sub(b.exitProbeRttAt) >= 0 && b.probeRttRoundPassed {
@@ -1250,7 +1373,7 @@ index 4185311..5b8bcb4 100644
  				b.minRttTimestamp = now
  				if b.debug {
  					b.debugPrint("MinRTT: %s", b.getMinRtt())
-@@ -904,6 +1519,10 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
+@@ -904,6 +1631,10 @@ func (b *bbrSender) updateRecoveryState(lastAckedPacket congestion.PacketNumber,
  	if !b.isAtFullBandwidth {
  		return
  	}
@@ -1261,7 +1384,7 @@ index 4185311..5b8bcb4 100644
  
  	// Exit recovery when there are no losses for a round.
  	if hasLosses {
-@@ -940,8 +1559,8 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
+@@ -940,8 +1671,8 @@ func (b *bbrSender) calculatePacingRate(bytesLost congestion.ByteCount) {
  		return
  	}
  
@@ -1272,7 +1395,7 @@ index 4185311..5b8bcb4 100644
  		b.pacingRate = targetRate
  		return
  	}
-@@ -980,7 +1599,7 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+@@ -980,7 +1711,7 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
  		return
  	}
  
@@ -1281,7 +1404,7 @@ index 4185311..5b8bcb4 100644
  	if b.isAtFullBandwidth {
  		// Add the max recently measured ack aggregation to CWND.
  		targetWindow += b.sampler.MaxAckHeight()
-@@ -1002,6 +1621,10 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
+@@ -1002,6 +1733,10 @@ func (b *bbrSender) calculateCongestionWindow(bytesAcked, excessAcked congestion
  		b.congestionWindow += bytesAcked
  	}
  
@@ -1292,7 +1415,7 @@ index 4185311..5b8bcb4 100644
  	// Enforce the limits on the congestion window.
  	b.congestionWindow = max(b.congestionWindow, b.minCongestionWindow)
  	b.congestionWindow = min(b.congestionWindow, b.maxCongestionWindow)
-@@ -1046,14 +1669,20 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
+@@ -1046,14 +1781,20 @@ func (b *bbrSender) shouldExitStartupDueToLoss(lastPacketSendState *sendTimeStat
  	}
  
  	inflightAtSend := lastPacketSendState.bytesInFlight
@@ -1320,7 +1443,7 @@ index 4185311..5b8bcb4 100644
  
  func (b *bbrSender) debugPrint(format string, a ...any) {
 diff --git a/core/internal/congestion/bbr/bbr_sender_test.go b/core/internal/congestion/bbr/bbr_sender_test.go
-index 5aff552..837c122 100644
+index 5aff552..613dbbd 100644
 --- a/core/internal/congestion/bbr/bbr_sender_test.go
 +++ b/core/internal/congestion/bbr/bbr_sender_test.go
 @@ -1,9 +1,12 @@
@@ -1336,7 +1459,7 @@ index 5aff552..837c122 100644
  	"github.com/stretchr/testify/require"
  )
  
-@@ -128,3 +131,453 @@ func TestParseProfile(t *testing.T) {
+@@ -128,3 +131,539 @@ func TestParseProfile(t *testing.T) {
  	_, err = ParseProfile("turbo")
  	require.EqualError(t, err, `unsupported BBR profile "turbo"`)
  }
@@ -1789,6 +1912,173 @@ index 5aff552..837c122 100644
 +	require.Equal(t, 8_000_000*BytesPerSecond, r1.Bandwidth)
 +	require.Equal(t, 1, lvl2)
 +	require.Equal(t, 8_000_000*BytesPerSecond, r2.Bandwidth)
++}
++
++func TestBbrCarefulResumeEmptyRetreat(t *testing.T) {
++	pm := NewPathMemory()
++	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 10), Port: 443}
++	pm.Remember(peer, PathResume{
++		Bandwidth: 10_000_000 * BytesPerSecond,
++		MinRTT:    50 * time.Millisecond,
++		Loss:      0.15,
++		Seen:      0.15,
++	}, time.Now())
++
++	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b.AttachPathMemory(pm, peer)
++
++	t0 := monotime.Now()
++	var pn congestion.PacketNumber = 1
++	var inFlight congestion.ByteCount
++	for i := 0; i < 32; i++ {
++		b.OnPacketSent(t0, inFlight, pn, 1200, true)
++		inFlight += 1200
++		pn++
++	}
++	t1 := t0.Add(50 * time.Millisecond)
++	b.OnCongestionEventEx(inFlight, t1, []congestion.AckedPacketInfo{{PacketNumber: 1, BytesAcked: 1200}}, nil)
++	inFlight -= 1200
++	require.Equal(t, uint8(crStateUnvalidated), b.crState)
++	require.True(t, b.crSeeded)
++	require.Equal(t, 1, b.fateRuns)
++
++	// Advance past crUntil with zero packets sent during unvalidated round trip.
++	b.OnCongestionEventEx(inFlight, t1.Add(60*time.Millisecond), []congestion.AckedPacketInfo{{PacketNumber: 2, BytesAcked: 1200}}, nil)
++	require.Equal(t, uint8(crStateDone), b.crState)
++	require.Equal(t, "not_used", b.crOutcome)
++	require.False(t, b.crSeeded)
++	require.Equal(t, 0, b.fateRuns)
++	require.Equal(t, float64(0), b.lossDown)
++	require.Equal(t, bbrMode(bbrModeStartup), b.mode)
++}
++
++func TestBbrStartupAppLimitedIsUncounted(t *testing.T) {
++	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b.sampler.OnAppLimited()
++	require.Equal(t, bbrMode(bbrModeStartup), b.mode)
++	require.Equal(t, uint8(bbrFateUncounted), b.currentFatePhase())
++}
++
++func TestBbrAgainOnLineKneeAndRandomLoss(t *testing.T) {
++	now := monotime.Now()
++	// Case 1: Policer (startup top loss 50%, drain loss 0%) locks knee.
++	b := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
++	b.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b.mode = bbrModeDrain
++	b.minRtt = 50 * time.Millisecond
++	b.maxBandwidth.Reset(20_000_000*BytesPerSecond, 1)
++	b.topRoundFate = bbrPhaseFate{delivered: 50 * 1200, lost: 50 * 1200}
++	b.startTotalFate = b.topRoundFate
++	b.againOnLine(now, bbrPhaseFate{delivered: 40 * 1200, lost: 0})
++	require.Equal(t, 20_000_000*BytesPerSecond, b.knee)
++
++	// Case 2: Random loss (startup top ~40%, drain ~40%) restarts Startup with lossDown capped <= 0.50.
++	b2 := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
++	b2.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b2.mode = bbrModeDrain
++	b2.minRtt = 50 * time.Millisecond
++	b2.isAtFullBandwidth = true
++	b2.topRoundFate = bbrPhaseFate{delivered: 30 * 1200, lost: 20 * 1200}
++	b2.startTotalFate = b2.topRoundFate
++	b2.againOnLine(now, bbrPhaseFate{delivered: 24 * 1200, lost: 16 * 1200})
++	require.Equal(t, Bandwidth(0), b2.knee)
++	require.Equal(t, bbrMode(bbrModeStartup), b2.mode)
++	require.False(t, b2.isAtFullBandwidth)
++	require.InDelta(t, 0.40, b2.lossDown, 0.01)
++
++	// Case 3: Random loss above 50% is still capped at bbrMaxRandomLoss (0.50).
++	b3 := NewBbrSender(DefaultClock{}, 1200, ProfileStandard)
++	b3.SetRTTStatsProvider(&fakeBbrRTTStats{min: 50 * time.Millisecond})
++	b3.mode = bbrModeDrain
++	b3.minRtt = 50 * time.Millisecond
++	b3.isAtFullBandwidth = true
++	b3.topRoundFate = bbrPhaseFate{delivered: 15 * 1200, lost: 35 * 1200}
++	b3.startTotalFate = b3.topRoundFate
++	b3.againOnLine(now, bbrPhaseFate{delivered: 12 * 1200, lost: 28 * 1200})
++	require.Equal(t, bbrMaxRandomLoss, b3.lossDown)
++}
+diff --git a/core/internal/congestion/bbr/chance.go b/core/internal/congestion/bbr/chance.go
+new file mode 100644
+index 0000000..c49e626
+--- /dev/null
++++ b/core/internal/congestion/bbr/chance.go
+@@ -0,0 +1,75 @@
++package bbr
++
++import "math"
++
++// bbrLossAlarm is how unlikely a count of lost packets has to be, under the
++// share a path has shown, for the path to be taken to lose otherwise.
++const bbrLossAlarm = 5e-4
++
++var bbrLogFactorials = func() (t [1200]float64) {
++	for i := range t {
++		t[i], _ = math.Lgamma(float64(i) + 1)
++	}
++	return
++}()
++
++func bbrLogFactorial(x int) float64 {
++	if x < len(bbrLogFactorials) {
++		return bbrLogFactorials[x]
++	}
++	v, _ := math.Lgamma(float64(x) + 1)
++	return v
++}
++
++// bbrTooMany reports whether k or more of n packets lost, each with probability
++// q, is less likely than bbrLossAlarm.
++func bbrTooMany(n, k int, q float64) bool {
++	if n <= 0 || k <= 0 || q <= 0 || q >= 1 {
++		return false
++	}
++	if k > n {
++		k = n
++	}
++	d := float64(k) - float64(n)*q
++	return d > 0 && d*d > 4*float64(n)*q*(1-q) && bbrBinomTail(n, k, q) < bbrLossAlarm
++}
++
++func bbrBinomTail(n, k int, q float64) float64 {
++	t := math.Exp(bbrLogFactorial(n) - bbrLogFactorial(k) - bbrLogFactorial(n-k) + float64(k)*math.Log(q) + float64(n-k)*math.Log1p(-q))
++	sum, odds := t, q/(1-q)
++	for i := k; i < n && sum < bbrLossAlarm && t > sum*1e-17; i++ {
++		t *= float64(n-i) / float64(i+1) * odds
++		sum += t
++	}
++	return sum
++}
++
++// bbrMoreThan is the one-sided Fisher's exact test p-value for whether the
++// first sample (k1 of n1) has a higher rate than the second (k2 of n2).
++func bbrMoreThan(n1, k1, n2, k2 int) float64 {
++	if n1 <= 0 || n2 <= 0 || k1 <= 0 {
++		return 1
++	}
++	n, k := n1+n2, k1+k2
++	lc := func(a, b int) float64 { return bbrLogFactorial(a) - bbrLogFactorial(b) - bbrLogFactorial(a-b) }
++	all := lc(n, n1)
++	hi := k
++	if n1 < hi {
++		hi = n1
++	}
++	sum := 0.0
++	for x := k1; x <= hi; x++ {
++		if k-x > n2 {
++			continue
++		}
++		t := math.Exp(lc(k, x) + lc(n-k, n1-x) - all)
++		sum += t
++		if t < sum*1e-12 {
++			break
++		}
++	}
++	if sum > 1 {
++		return 1
++	}
++	return sum
 +}
 diff --git a/core/internal/congestion/bbr/path_memory.go b/core/internal/congestion/bbr/path_memory.go
 new file mode 100644
@@ -6617,10 +6907,10 @@ index 0000000..af4c7ed
 +}
 diff --git a/extras/obfs/tsubasa_fec.go b/extras/obfs/tsubasa_fec.go
 new file mode 100644
-index 0000000..3067ec7
+index 0000000..68d6c07
 --- /dev/null
 +++ b/extras/obfs/tsubasa_fec.go
-@@ -0,0 +1,1055 @@
+@@ -0,0 +1,1032 @@
 +package obfs
 +
 +import (
@@ -6692,6 +6982,10 @@ index 0000000..3067ec7
 +	}
 +	n := 0
 +	if k := fecBestKernel; k != nil && len(dst) >= k.block {
++		if k.tail || k.block == 1 {
++			k.mulAdd(dst, src, c)
++			return
++		}
 +		n = len(dst) &^ (k.block - 1)
 +		k.mulAdd(dst[:n], src[:n], c)
 +	}
@@ -6780,27 +7074,6 @@ index 0000000..3067ec7
 +	out := make([]byte, k)
 +	genCoeffsInto(seed, out)
 +	return out
-+}
-+
-+var fecTmpPool = sync.Pool{
-+	New: func() any {
-+		b := make([]byte, fecMaxSymE)
-+		return &b
-+	},
-+}
-+
-+func getFecTmp(size int) (*[]byte, []byte) {
-+	if size <= fecMaxSymE {
-+		bp := fecTmpPool.Get().(*[]byte)
-+		return bp, (*bp)[:size]
-+	}
-+	return nil, make([]byte, size)
-+}
-+
-+func putFecTmp(bp *[]byte) {
-+	if bp != nil && cap(*bp) == fecMaxSymE {
-+		fecTmpPool.Put(bp)
-+	}
 +}
 +
 +// fecRebuildMissing returns the sources missing from have (nil where missing),
@@ -6976,40 +7249,46 @@ index 0000000..3067ec7
 +
 +func (e *fecEncoder) addSource(payload []byte) (gen uint32, idx int) {
 +	gen, idx = e.gen, len(e.cur)
++	if idx < cap(e.cur) {
++		e.cur = e.cur[:idx+1]
++		e.cur[idx] = append(e.cur[idx][:0], payload...)
++		return gen, idx
++	}
 +	cp := make([]byte, len(payload))
 +	copy(cp, payload)
 +	e.cur = append(e.cur, cp)
 +	return gen, idx
 +}
 +
-+func encodeFecRepair(gen uint32, r int, src [][]byte, E int, tmp []byte) (fecRepairMeta, []byte) {
++func encodeFecRepairs(gen uint32, startR, n int, src [][]byte, E int) ([]fecRepairMeta, [][]byte) {
 +	k := len(src)
-+	seed := repairSeed(gen, r)
-+	c := make([]byte, E)
++	metas := make([]fecRepairMeta, n)
++	coded := make([][]byte, n)
++	buf := make([]byte, n*E)
 +	var coeffsBuf [fecMaxGenK]byte
 +	coeffs := coeffsBuf[:k]
-+	genCoeffsInto(seed, coeffs)
-+	var tmpPtr *[]byte
-+	if cap(tmp) < E {
-+		tmpPtr, tmp = getFecTmp(E)
-+		defer putFecTmp(tmpPtr)
-+	} else {
-+		tmp = tmp[:E]
-+	}
-+	for i, s := range src {
-+		binary.BigEndian.PutUint16(tmp[0:fecSymLenHdr], uint16(len(s)))
-+		copy(tmp[fecSymLenHdr:], s)
-+		if tail := fecSymLenHdr + len(s); tail < E {
-+			clear(tmp[tail:E])
++	for i := 0; i < n; i++ {
++		seed := repairSeed(gen, startR+i)
++		genCoeffsInto(seed, coeffs)
++		c := buf[i*E : (i+1)*E : (i+1)*E]
++		for j, s := range src {
++			f := coeffs[j]
++			row := &gfMulTable[f]
++			c[0] ^= row[byte(len(s)>>8)]
++			c[1] ^= row[byte(len(s))]
++			if len(s) > 0 {
++				gfAddMul(c[fecSymLenHdr:fecSymLenHdr+len(s)], s, f)
++			}
 +		}
-+		gfAddMul(c, tmp, coeffs[i])
++		metas[i] = fecRepairMeta{
++			Gen:  gen,
++			K:    uint8(k),
++			E:    uint16(E),
++			Seed: seed,
++		}
++		coded[i] = c
 +	}
-+	return fecRepairMeta{
-+		Gen:  gen,
-+		K:    uint8(k),
-+		E:    uint16(E),
-+		Seed: seed,
-+	}, c
++	return metas, coded
 +}
 +
 +func (e *fecEncoder) seal(n int) (metas []fecRepairMeta, coded [][]byte) {
@@ -7027,13 +7306,7 @@ index 0000000..3067ec7
 +		}
 +	}
 +	if n > 0 {
-+		tmpPtr, tmp := getFecTmp(E)
-+		for r := 0; r < n; r++ {
-+			m, c := encodeFecRepair(e.gen, r, e.cur, E, tmp)
-+			metas = append(metas, m)
-+			coded = append(coded, c)
-+		}
-+		putFecTmp(tmpPtr)
++		metas, coded = encodeFecRepairs(e.gen, 0, n, e.cur, E)
 +	}
 +	if e.keepGens > 0 {
 +		now := e.nowFn()
@@ -7094,14 +7367,8 @@ index 0000000..3067ec7
 +	if n <= 0 {
 +		return nil, nil
 +	}
-+	tmpPtr, tmp := getFecTmp(sg.e)
-+	for i := 0; i < n; i++ {
-+		m, c := encodeFecRepair(sg.gen, sg.nextR, sg.src, sg.e, tmp)
-+		sg.nextR++
-+		metas = append(metas, m)
-+		coded = append(coded, c)
-+	}
-+	putFecTmp(tmpPtr)
++	metas, coded = encodeFecRepairs(sg.gen, sg.nextR, n, sg.src, sg.e)
++	sg.nextR += n
 +	return metas, coded
 +}
 +
@@ -7678,19 +7945,20 @@ index 0000000..3067ec7
 +}
 diff --git a/extras/obfs/tsubasa_fec_kernel.go b/extras/obfs/tsubasa_fec_kernel.go
 new file mode 100644
-index 0000000..f958b49
+index 0000000..ad7f06d
 --- /dev/null
 +++ b/extras/obfs/tsubasa_fec_kernel.go
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,44 @@
 +package obfs
 +
 +// fecKernel multiplies a run of bytes by one GF(256) coefficient with SIMD
-+// instructions. There are five kernels: on amd64 GFNI at 512 bits and at 256,
-+// and AVX2; on arm64 NEON, with and without SHA-3 EOR3. Anything older, or
-+// builds with -tags purego, falls back to the branchless 256x256 gfMulTable.
++// instructions. There are six kernels: on amd64 GFNI at 512 bits and at 256,
++// AVX2, and SSSE3; on arm64 NEON, with and without SHA-3 EOR3. Anything older,
++// or builds with -tags purego, falls back to the branchless 256x256 gfMulTable.
 +type fecKernel struct {
 +	name   string
-+	block  int // power of two; 1 accepts any non-empty length
++	block  int  // power of two; 1 accepts any non-empty length
++	tail   bool // mulAdd handles any length >= block including non-multiples
 +	usable bool
 +	why    string
 +	mulAdd func(dst, src []byte, c byte)
@@ -7727,10 +7995,10 @@ index 0000000..f958b49
 +}()
 diff --git a/extras/obfs/tsubasa_fec_kernel_amd64.go b/extras/obfs/tsubasa_fec_kernel_amd64.go
 new file mode 100644
-index 0000000..4b2d392
+index 0000000..19eb74c
 --- /dev/null
 +++ b/extras/obfs/tsubasa_fec_kernel_amd64.go
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,112 @@
 +//go:build amd64 && !purego
 +
 +package obfs
@@ -7740,6 +8008,12 @@ index 0000000..4b2d392
 +// fecCpuid7 reads leaf 7 of CPUID because x/sys/cpu only reports GFNI together
 +// with AVX-512, while the 256-bit VGF2P8AFFINEQB form only requires AVX2.
 +func fecCpuid7() (ebx, ecx, edx uint32)
++
++//go:noescape
++func fecMulAddSSSE3(tab *[32]byte, dst, src *byte, n int)
++
++//go:noescape
++func fecMulSSSE3(tab *[32]byte, dst, src *byte, n int)
 +
 +//go:noescape
 +func fecMulAddAVX2(tab *[32]byte, dst, src *byte, n int)
@@ -7799,6 +8073,7 @@ index 0000000..4b2d392
 +		{
 +			name:   "gfni",
 +			block:  32,
++			tail:   true,
 +			usable: cpu.X86.HasAVX2 && gfni,
 +			why:    "no GFNI with AVX2",
 +			mulAdd: func(dst, src []byte, c byte) {
@@ -7811,6 +8086,7 @@ index 0000000..4b2d392
 +		{
 +			name:   "avx2",
 +			block:  32,
++			tail:   true,
 +			usable: cpu.X86.HasAVX2,
 +			why:    "no AVX2",
 +			mulAdd: func(dst, src []byte, c byte) {
@@ -7820,14 +8096,27 @@ index 0000000..4b2d392
 +				fecMulAVX2(&fecNibbles[c], &dst[0], &src[0], len(dst))
 +			},
 +		},
++		{
++			name:   "ssse3",
++			block:  16,
++			tail:   true,
++			usable: cpu.X86.HasSSSE3,
++			why:    "no SSSE3",
++			mulAdd: func(dst, src []byte, c byte) {
++				fecMulAddSSSE3(&fecNibbles[c], &dst[0], &src[0], len(dst))
++			},
++			mul: func(dst, src []byte, c byte) {
++				fecMulSSSE3(&fecNibbles[c], &dst[0], &src[0], len(dst))
++			},
++		},
 +	}
 +}()
 diff --git a/extras/obfs/tsubasa_fec_kernel_amd64.s b/extras/obfs/tsubasa_fec_kernel_amd64.s
 new file mode 100644
-index 0000000..3b7a43a
+index 0000000..9caaf64
 --- /dev/null
 +++ b/extras/obfs/tsubasa_fec_kernel_amd64.s
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,249 @@
 +//go:build amd64 && !purego
 +
 +#include "textflag.h"
@@ -7842,6 +8131,26 @@ index 0000000..3b7a43a
 +	MOVL DX, edx+8(FP)
 +	RET
 +
++// Zeros, then ones: the 32 bytes from r on keep the last r of 32.
++DATA last<>+0(SB)/8, $0
++DATA last<>+8(SB)/8, $0
++DATA last<>+16(SB)/8, $0
++DATA last<>+24(SB)/8, $0
++DATA last<>+32(SB)/8, $-1
++DATA last<>+40(SB)/8, $-1
++DATA last<>+48(SB)/8, $-1
++DATA last<>+56(SB)/8, $-1
++GLOBL last<>(SB), RODATA|NOPTR, $64
++
++// x times the coefficient, by way of high.
++#define PRODUCT(x, high) \
++	VPSRLQ  $4, x, high; \
++	VPAND   Y2, x, x; \
++	VPAND   Y2, high, high; \
++	VPSHUFB x, Y0, x; \
++	VPSHUFB high, Y1, high; \
++	VPXOR   x, high, x
++
 +// func fecMulAddAVX2(tab *[32]byte, dst, src *byte, n int)
 +TEXT ·fecMulAddAVX2(SB), NOSPLIT, $0-32
 +	MOVQ tab+0(FP), AX
@@ -7854,20 +8163,45 @@ index 0000000..3b7a43a
 +	VMOVQ DX, X2
 +	VPBROADCASTQ X2, Y2
 +
-+addloop:
++	// Handle bytes past the last whole 32-byte block first, masked.
++	MOVQ CX, BX
++	ANDQ $31, BX
++	JZ   addwhole
++	VMOVDQU -32(SI)(CX*1), Y3
++	PRODUCT(Y3, Y4)
++	LEAQ    last<>(SB), DX
++	VPAND   (DX)(BX*1), Y3, Y3
++	VPXOR   -32(DI)(CX*1), Y3, Y3
++	VMOVDQU Y3, -32(DI)(CX*1)
++	SUBQ    BX, CX
++
++addwhole:
++	TESTQ $32, CX
++	JZ    addloop
 +	VMOVDQU (SI), Y3
-+	VPSRLQ  $4, Y3, Y4
-+	VPAND   Y2, Y3, Y3
-+	VPAND   Y2, Y4, Y4
-+	VPSHUFB Y3, Y0, Y3
-+	VPSHUFB Y4, Y1, Y4
-+	VPXOR   Y3, Y4, Y3
++	PRODUCT(Y3, Y4)
 +	VPXOR   (DI), Y3, Y3
 +	VMOVDQU Y3, (DI)
 +	ADDQ    $32, SI
 +	ADDQ    $32, DI
 +	SUBQ    $32, CX
++	JZ      adddone
++
++addloop:
++	VMOVDQU (SI), Y3
++	VMOVDQU 32(SI), Y5
++	PRODUCT(Y3, Y4)
++	PRODUCT(Y5, Y6)
++	VPXOR   (DI), Y3, Y3
++	VPXOR   32(DI), Y5, Y5
++	VMOVDQU Y3, (DI)
++	VMOVDQU Y5, 32(DI)
++	ADDQ    $64, SI
++	ADDQ    $64, DI
++	SUBQ    $64, CX
 +	JNZ     addloop
++
++adddone:
 +	VZEROUPPER
 +	RET
 +
@@ -7905,8 +8239,20 @@ index 0000000..3b7a43a
 +	MOVQ dst+8(FP), DI
 +	MOVQ src+16(FP), SI
 +	MOVQ n+24(FP), CX
++	MOVQ CX, BX
++	ANDQ $31, BX
++	JZ   gaddwhole
++	VMOVDQU        -32(SI)(CX*1), Y1
++	VGF2P8AFFINEQB $0, Y0, Y1, Y1
++	LEAQ           last<>(SB), DX
++	VPAND          (DX)(BX*1), Y1, Y1
++	VPXOR          -32(DI)(CX*1), Y1, Y1
++	VMOVDQU        Y1, -32(DI)(CX*1)
++	SUBQ           BX, CX
 +
-+gaddloop:
++gaddwhole:
++	TESTQ $32, CX
++	JZ    gaddloop
 +	VMOVDQU        (SI), Y1
 +	VGF2P8AFFINEQB $0, Y0, Y1, Y1
 +	VPXOR          (DI), Y1, Y1
@@ -7914,7 +8260,23 @@ index 0000000..3b7a43a
 +	ADDQ           $32, SI
 +	ADDQ           $32, DI
 +	SUBQ           $32, CX
++	JZ             gadddone
++
++gaddloop:
++	VMOVDQU        (SI), Y1
++	VMOVDQU        32(SI), Y2
++	VGF2P8AFFINEQB $0, Y0, Y1, Y1
++	VGF2P8AFFINEQB $0, Y0, Y2, Y2
++	VPXOR          (DI), Y1, Y1
++	VPXOR          32(DI), Y2, Y2
++	VMOVDQU        Y1, (DI)
++	VMOVDQU        Y2, 32(DI)
++	ADDQ           $64, SI
++	ADDQ           $64, DI
++	SUBQ           $64, CX
 +	JNZ            gaddloop
++
++gadddone:
 +	VZEROUPPER
 +	RET
 +
@@ -8006,10 +8368,10 @@ index 0000000..3b7a43a
 +	RET
 diff --git a/extras/obfs/tsubasa_fec_kernel_arm64.go b/extras/obfs/tsubasa_fec_kernel_arm64.go
 new file mode 100644
-index 0000000..fb2d8d6
+index 0000000..ea40db5
 --- /dev/null
 +++ b/extras/obfs/tsubasa_fec_kernel_arm64.go
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,42 @@
 +//go:build arm64 && !purego
 +
 +package obfs
@@ -8029,6 +8391,7 @@ index 0000000..fb2d8d6
 +	{
 +		name:   "neon-eor3",
 +		block:  16,
++		tail:   true,
 +		usable: cpu.ARM64.HasSHA3,
 +		why:    "no SHA-3 instructions",
 +		mulAdd: func(dst, src []byte, c byte) {
@@ -8041,6 +8404,7 @@ index 0000000..fb2d8d6
 +	{
 +		name:   "neon",
 +		block:  16,
++		tail:   true,
 +		usable: true,
 +		mulAdd: func(dst, src []byte, c byte) {
 +			fecMulAddNEON(&fecNibbles[c], &dst[0], &src[0], len(dst))
@@ -8052,13 +8416,46 @@ index 0000000..fb2d8d6
 +}
 diff --git a/extras/obfs/tsubasa_fec_kernel_arm64.s b/extras/obfs/tsubasa_fec_kernel_arm64.s
 new file mode 100644
-index 0000000..5c7a5e4
+index 0000000..a40ae71
 --- /dev/null
 +++ b/extras/obfs/tsubasa_fec_kernel_arm64.s
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,150 @@
 +//go:build arm64 && !purego
 +
 +#include "textflag.h"
++
++// The NEON kernels: a byte's product is the low half's plus the high half's,
++// each found by a table lookup (TBL) in its table of sixteen. n is at least 16,
++// and for mul a multiple of it. The adding ones take two runs of 16 a turn,
++// after one alone where n has an odd number of them.
++
++DATA last<>+0(SB)/8, $0
++DATA last<>+8(SB)/8, $0
++DATA last<>+16(SB)/8, $-1
++DATA last<>+24(SB)/8, $-1
++GLOBL last<>(SB), RODATA|NOPTR, $32
++
++// The R5 = n%16 bytes past the last whole 16, as the last 16 with the others
++// masked out, and R3 = n without them.
++#define LAST \
++	ADD   R2, R3, R6; \
++	ADD   R1, R3, R7; \
++	SUB   $16, R6; \
++	SUB   $16, R7; \
++	VLD1  (R6), [V3.B16]; \
++	VLD1  (R7), [V5.B16]; \
++	MOVD  $last<>(SB), R8; \
++	ADD   R5, R8; \
++	VLD1  (R8), [V6.B16]; \
++	VUSHR $4, V3.B16, V4.B16; \
++	VAND  V2.B16, V3.B16, V3.B16; \
++	VTBL  V3.B16, [V0.B16], V3.B16; \
++	VTBL  V4.B16, [V1.B16], V4.B16; \
++	VEOR  V3.B16, V4.B16, V3.B16; \
++	VAND  V6.B16, V3.B16, V3.B16; \
++	VEOR  V5.B16, V3.B16, V3.B16; \
++	VST1  [V3.B16], (R7); \
++	SUB   R5, R3
 +
 +// func fecMulAddNEON(tab *[32]byte, dst, src *byte, n int)
 +TEXT ·fecMulAddNEON(SB), NOSPLIT, $0-32
@@ -8068,19 +8465,44 @@ index 0000000..5c7a5e4
 +	MOVD  n+24(FP), R3
 +	VLD1  (R0), [V0.B16, V1.B16]
 +	VMOVI $15, V2.B16
++	ANDS  $15, R3, R5
++	BEQ   addwhole
++	LAST
 +
-+addloop:
++addwhole:
++	TBZ   $4, R3, addloop
 +	VLD1.P 16(R2), [V3.B16]
++	VLD1   (R1), [V5.B16]
 +	VUSHR  $4, V3.B16, V4.B16
 +	VAND   V2.B16, V3.B16, V3.B16
 +	VTBL   V3.B16, [V0.B16], V3.B16
 +	VTBL   V4.B16, [V1.B16], V4.B16
 +	VEOR   V3.B16, V4.B16, V3.B16
-+	VLD1   (R1), [V5.B16]
 +	VEOR   V5.B16, V3.B16, V3.B16
 +	VST1.P [V3.B16], 16(R1)
 +	SUBS   $16, R3
++	BEQ    adddone
++
++addloop:
++	VLD1.P 32(R2), [V3.B16, V4.B16]
++	VLD1   (R1), [V5.B16, V6.B16]
++	VUSHR  $4, V3.B16, V7.B16
++	VUSHR  $4, V4.B16, V8.B16
++	VAND   V2.B16, V3.B16, V3.B16
++	VAND   V2.B16, V4.B16, V4.B16
++	VTBL   V3.B16, [V0.B16], V3.B16
++	VTBL   V7.B16, [V1.B16], V7.B16
++	VTBL   V4.B16, [V0.B16], V4.B16
++	VTBL   V8.B16, [V1.B16], V8.B16
++	VEOR   V3.B16, V7.B16, V3.B16
++	VEOR   V4.B16, V8.B16, V4.B16
++	VEOR   V5.B16, V3.B16, V16.B16
++	VEOR   V6.B16, V4.B16, V17.B16
++	VST1.P [V16.B16, V17.B16], 32(R1)
++	SUBS   $32, R3
 +	BNE    addloop
++
++adddone:
 +	RET
 +
 +// func fecMulNEON(tab *[32]byte, dst, src *byte, n int)
@@ -8112,8 +8534,12 @@ index 0000000..5c7a5e4
 +	MOVD  n+24(FP), R3
 +	VLD1  (R0), [V0.B16, V1.B16]
 +	VMOVI $15, V2.B16
++	ANDS  $15, R3, R5
++	BEQ   eor3whole
++	LAST
 +
-+eor3loop:
++eor3whole:
++	TBZ   $4, R3, eor3loop
 +	VLD1.P 16(R2), [V3.B16]
 +	VLD1   (R1), [V5.B16]
 +	VUSHR  $4, V3.B16, V4.B16
@@ -8123,7 +8549,26 @@ index 0000000..5c7a5e4
 +	VEOR3  V3.B16, V4.B16, V5.B16, V3.B16
 +	VST1.P [V3.B16], 16(R1)
 +	SUBS   $16, R3
++	BEQ    eor3done
++
++eor3loop:
++	VLD1.P 32(R2), [V3.B16, V4.B16]
++	VLD1   (R1), [V5.B16, V6.B16]
++	VUSHR  $4, V3.B16, V7.B16
++	VUSHR  $4, V4.B16, V8.B16
++	VAND   V2.B16, V3.B16, V3.B16
++	VAND   V2.B16, V4.B16, V4.B16
++	VTBL   V3.B16, [V0.B16], V3.B16
++	VTBL   V7.B16, [V1.B16], V7.B16
++	VTBL   V4.B16, [V0.B16], V4.B16
++	VTBL   V8.B16, [V1.B16], V8.B16
++	VEOR3  V3.B16, V7.B16, V5.B16, V16.B16
++	VEOR3  V4.B16, V8.B16, V6.B16, V17.B16
++	VST1.P [V16.B16, V17.B16], 32(R1)
++	SUBS   $32, R3
 +	BNE    eor3loop
++
++eor3done:
 +	RET
 diff --git a/extras/obfs/tsubasa_fec_kernel_other.go b/extras/obfs/tsubasa_fec_kernel_other.go
 new file mode 100644
@@ -8136,6 +8581,88 @@ index 0000000..d35d8c4
 +package obfs
 +
 +var fecKernels []fecKernel
+diff --git a/extras/obfs/tsubasa_fec_kernel_ssse3_amd64.s b/extras/obfs/tsubasa_fec_kernel_ssse3_amd64.s
+new file mode 100644
+index 0000000..058db94
+--- /dev/null
++++ b/extras/obfs/tsubasa_fec_kernel_ssse3_amd64.s
+@@ -0,0 +1,76 @@
++//go:build amd64 && !purego
++
++#include "textflag.h"
++
++DATA last16<>+0(SB)/8, $0
++DATA last16<>+8(SB)/8, $0
++DATA last16<>+16(SB)/8, $-1
++DATA last16<>+24(SB)/8, $-1
++GLOBL last16<>(SB), RODATA|NOPTR, $32
++
++#define ARGS \
++	MOVQ       tab+0(FP), AX;            \
++	MOVQ       dst+8(FP), DI;            \
++	MOVQ       src+16(FP), SI;           \
++	MOVQ       n+24(FP), CX;             \
++	XORL       R8, R8;                   \
++	MOVOU      (AX), X0;                 \
++	MOVOU      16(AX), X1;               \
++	MOVQ       $0x0f0f0f0f0f0f0f0f, DX;  \
++	MOVQ       DX, X2;                   \
++	PUNPCKLQDQ X2, X2
++
++// X3 becomes its sixteen bytes' products, by the tables of nibbles in X0 and
++// X1. X4 and X5 are lost.
++#define PRODUCT16 \
++	MOVO   X3, X4; \
++	PSRLQ  $4, X4; \
++	PAND   X2, X3; \
++	PAND   X2, X4; \
++	MOVO   X0, X5; \
++	PSHUFB X3, X5; \
++	MOVO   X1, X3; \
++	PSHUFB X4, X3; \
++	PXOR   X5, X3
++
++// func fecMulAddSSSE3(tab *[32]byte, dst, src *byte, n int)
++TEXT ·fecMulAddSSSE3(SB), NOSPLIT, $0-32
++	ARGS
++
++	// What is past the last whole 16 goes first, as in fecMulAddAVX2.
++	MOVQ  CX, BX
++	ANDQ  $15, BX
++	JZ    loop
++	MOVOU -16(SI)(CX*1), X3
++	PRODUCT16
++	LEAQ  last16<>(SB), DX
++	MOVOU (DX)(BX*1), X4
++	PAND  X4, X3
++	MOVOU -16(DI)(CX*1), X4
++	PXOR  X4, X3
++	MOVOU X3, -16(DI)(CX*1)
++	SUBQ  BX, CX
++
++loop:
++	MOVOU (SI)(R8*1), X3
++	PRODUCT16
++	MOVOU (DI)(R8*1), X4
++	PXOR  X4, X3
++	MOVOU X3, (DI)(R8*1)
++	ADDQ  $16, R8
++	CMPQ  R8, CX
++	JB    loop
++	RET
++
++// func fecMulSSSE3(tab *[32]byte, dst, src *byte, n int)
++TEXT ·fecMulSSSE3(SB), NOSPLIT, $0-32
++	ARGS
++
++loop:
++	MOVOU (SI)(R8*1), X3
++	PRODUCT16
++	MOVOU X3, (DI)(R8*1)
++	ADDQ  $16, R8
++	CMPQ  R8, CX
++	JB    loop
++	RET
 diff --git a/extras/obfs/tsubasa_proto.go b/extras/obfs/tsubasa_proto.go
 new file mode 100644
 index 0000000..b18e548
@@ -9483,10 +10010,10 @@ index 0000000..b18e548
 +}
 diff --git a/extras/obfs/tsubasa_test.go b/extras/obfs/tsubasa_test.go
 new file mode 100644
-index 0000000..202afe9
+index 0000000..b933438
 --- /dev/null
 +++ b/extras/obfs/tsubasa_test.go
-@@ -0,0 +1,2470 @@
+@@ -0,0 +1,2569 @@
 +package obfs
 +
 +import (
@@ -11955,6 +12482,105 @@ index 0000000..202afe9
 +	}
 +	if msgs := rx.handleDecoded(plain, &net.UDPAddr{IP: net.IPv4(127, 0, 1, 1), Port: 40000}, nil); len(msgs) != 0 {
 +		t.Fatalf("expected tsFrameJunk to be silently dropped, got %d msgs", len(msgs))
++	}
++}
++
++func TestTsubasaFecKernelsAllLengths(t *testing.T) {
++	lengths := []int{1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 95, 96, 97, 127, 128, 129, 1302}
++	coeffs := []byte{0, 1, 2, 7, 173, 255}
++	const guard = 16
++	const sentinel = 0xA5
++	rng := rand.New(rand.NewSource(99))
++
++	for _, k := range fecKernels {
++		if !k.usable {
++			continue
++		}
++		k := k
++		t.Run(k.name, func(t *testing.T) {
++			for _, n := range lengths {
++				if n < k.block || (!k.tail && k.block != 1 && n%k.block != 0) {
++					continue
++				}
++				src := make([]byte, n)
++				rng.Read(src)
++				dstInit := make([]byte, n)
++				rng.Read(dstInit)
++				for _, c := range coeffs {
++					want := make([]byte, n)
++					copy(want, dstInit)
++					row := &gfMulTable[c]
++					for i := 0; i < n; i++ {
++						want[i] ^= row[src[i]]
++					}
++					buf := make([]byte, guard+n+guard)
++					for i := range buf {
++						buf[i] = sentinel
++					}
++					dst := buf[guard : guard+n]
++					copy(dst, dstInit)
++					k.mulAdd(dst, src, c)
++					if !bytes.Equal(dst, want) {
++						t.Fatalf("kernel=%s n=%d c=%d mismatch", k.name, n, c)
++					}
++					for i := 0; i < guard; i++ {
++						if buf[i] != sentinel || buf[guard+n+i] != sentinel {
++							t.Fatalf("kernel=%s n=%d c=%d wrote outside bounds", k.name, n, c)
++						}
++					}
++				}
++			}
++		})
++	}
++}
++
++func TestTsubasaFecZeroCopyMixedLengths(t *testing.T) {
++	enc := newFecEncoder()
++	enc.setRetention(8, 1<<20, 5*time.Second)
++	dec := newFecDecoder(16)
++	rng := rand.New(rand.NewSource(123))
++
++	lens := []int{0, 1, 17, 63, 257, 1302}
++	payloads := make([][]byte, len(lens))
++	for i, l := range lens {
++		p := make([]byte, l)
++		rng.Read(p)
++		payloads[i] = p
++		enc.addSource(p)
++	}
++	metas, coded := enc.seal(2)
++	if len(metas) != 2 || len(coded) != 2 {
++		t.Fatalf("expected 2 repairs, got %d/%d", len(metas), len(coded))
++	}
++	// Request one extra repair via moreRepairs (exercises retention + encodeFecRepairs).
++	moreM, moreC := enc.moreRepairs(metas[0].Gen, 1, time.Now())
++	if len(moreM) != 1 || len(moreC) != 1 {
++		t.Fatalf("expected 1 extra repair, got %d/%d", len(moreM), len(moreC))
++	}
++	// Drop indices 0, 2, 5 and reconstruct using all 3 repairs.
++	got := make(map[int][]byte)
++	for i, p := range payloads {
++		if i == 0 || i == 2 || i == 5 {
++			continue
++		}
++		for _, rec := range dec.addSource(metas[0].Gen, i, i == len(payloads)-1, p) {
++			got[rec.Idx] = rec.Payload
++		}
++	}
++	for _, rec := range dec.addRepair(metas[0], coded[0]) {
++		got[rec.Idx] = rec.Payload
++	}
++	for _, rec := range dec.addRepair(metas[1], coded[1]) {
++		got[rec.Idx] = rec.Payload
++	}
++	for _, rec := range dec.addRepair(moreM[0], moreC[0]) {
++		got[rec.Idx] = rec.Payload
++	}
++	for i, want := range payloads {
++		g, ok := got[i]
++		if !ok || !bytes.Equal(g, want) {
++			t.Fatalf("idx=%d mismatch: ok=%v len=%d wantLen=%d", i, ok, len(g), len(want))
++		}
 +	}
 +}
 -- 
