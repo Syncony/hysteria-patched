@@ -1,4 +1,4 @@
-From 10997e88cc90843671d208aa4754712c05460407 Mon Sep 17 00:00:00 2001
+From 66f6f87604f972cb9c9e6c3f9763cfcc2984f9a0 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 13:06:36 +0800
 Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
@@ -23,13 +23,13 @@ Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
  extras/obfs/tsubasa_batch_linux.go            |  124 +
  extras/obfs/tsubasa_batch_other.go            |   24 +
  extras/obfs/tsubasa_conn.go                   | 4591 +++++++++++++++++
- extras/obfs/tsubasa_faketcp.go                |  817 +++
+ extras/obfs/tsubasa_faketcp.go                |  837 +++
  extras/obfs/tsubasa_faketcp_batch.go          |  347 ++
  extras/obfs/tsubasa_faketcp_fw.go             |  206 +
  extras/obfs/tsubasa_faketcp_linux.go          | 1532 ++++++
  extras/obfs/tsubasa_faketcp_other.go          |   32 +
  extras/obfs/tsubasa_faketcp_pieces_linux.go   |  321 ++
- extras/obfs/tsubasa_faketcp_test.go           |  757 +++
+ extras/obfs/tsubasa_faketcp_test.go           |  815 +++
  extras/obfs/tsubasa_faketcp_track.go          |  102 +
  extras/obfs/tsubasa_faketcp_track_linux.go    |   30 +
  extras/obfs/tsubasa_faketcp_track_other.go    |    7 +
@@ -48,7 +48,7 @@ Subject: [PATCH] feat: add tsubasa obfs layer and anti-avalanche Brutal/BBR CC
  extras/obfs/tsubasa_lengths.go                |  210 +
  extras/obfs/tsubasa_proto.go                  | 1403 +++++
  extras/obfs/tsubasa_test.go                   | 2569 +++++++++
- 44 files changed, 21864 insertions(+), 186 deletions(-)
+ 44 files changed, 21942 insertions(+), 186 deletions(-)
  create mode 100644 core/internal/congestion/bbr/bbr_312_test.go
  create mode 100644 core/internal/congestion/bbr/chance.go
  create mode 100644 core/internal/congestion/bbr/path_memory.go
@@ -9438,10 +9438,10 @@ index 0000000..b720836
 +}
 diff --git a/extras/obfs/tsubasa_faketcp.go b/extras/obfs/tsubasa_faketcp.go
 new file mode 100644
-index 0000000..15544d0
+index 0000000..3dea9a9
 --- /dev/null
 +++ b/extras/obfs/tsubasa_faketcp.go
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,837 @@
 +package obfs
 +
 +import (
@@ -9472,6 +9472,7 @@ index 0000000..15544d0
 +	tsFakeTCPIPv4HdrLen = 20
 +	tsFakeTCPHdrLen     = 20
 +	tsFakeTCPMaxPayload = 0xFFFF - tsFakeTCPIPv4HdrLen - tsFakeTCPHdrLen
++	tsFakeTCPFarAhead   = 1 << 20
 +
 +	tsFakeTCPMSS            = 1460
 +	tsFakeTCPSYNWindow      = 64240
@@ -9773,28 +9774,28 @@ index 0000000..15544d0
 +	return b
 +}
 +
-+func tsParseFakeTCPPacketV4(b []byte) (tsFakeTCPSegment, error) {
++func tsParseFakeTCPPacketV4NoCsum(b []byte) (tsFakeTCPSegment, []byte, error) {
 +	var s tsFakeTCPSegment
 +	if len(b) < tsFakeTCPIPv4HdrLen {
-+		return s, errFakeTCPShort
++		return s, nil, errFakeTCPShort
 +	}
 +	if b[0]>>4 != 4 || b[9] != 6 {
-+		return s, errFakeTCPNotTCP
++		return s, nil, errFakeTCPNotTCP
 +	}
 +	ihl := int(b[0]&0x0F) * 4
 +	if ihl < tsFakeTCPIPv4HdrLen || len(b) < ihl+tsFakeTCPHdrLen {
-+		return s, errFakeTCPShort
++		return s, nil, errFakeTCPShort
 +	}
 +	copy(s.srcIP[:], b[12:16])
 +	copy(s.dstIP[:], b[16:20])
 +	total := int(binary.BigEndian.Uint16(b[2:4]))
 +	if total < ihl+tsFakeTCPHdrLen || total > len(b) {
-+		return s, errFakeTCPShort
++		return s, nil, errFakeTCPShort
 +	}
 +	t := b[ihl:total]
 +	dataOff := int(t[12]>>4) * 4
 +	if dataOff < tsFakeTCPHdrLen || dataOff > len(t) {
-+		return s, errFakeTCPShort
++		return s, nil, errFakeTCPShort
 +	}
 +	s.srcPort = binary.BigEndian.Uint16(t[0:2])
 +	s.dstPort = binary.BigEndian.Uint16(t[2:4])
@@ -9806,6 +9807,14 @@ index 0000000..15544d0
 +	s.id = binary.BigEndian.Uint16(b[4:6])
 +	s.ttl = b[8]
 +	s.payload = t[dataOff:]
++	return s, t, nil
++}
++
++func tsParseFakeTCPPacketV4(b []byte) (tsFakeTCPSegment, error) {
++	s, t, err := tsParseFakeTCPPacketV4NoCsum(b)
++	if err != nil {
++		return s, err
++	}
 +	if !tsSegmentSoundV4(s.srcIP, s.dstIP, t) {
 +		return s, errFakeTCPChecksum
 +	}
@@ -10170,20 +10179,30 @@ index 0000000..15544d0
 +
 +func (e *tsFakeTCPEndpoint) OnPacket(raw []byte) (send [][]byte, deliver [][]byte) {
 +	var (
-+		s   tsFakeTCPSegment
-+		err error
++		s        tsFakeTCPSegment
++		tcpSlice []byte
++		err      error
 +	)
 +	if e.isV6 {
 +		s, err = tsParseFakeTCPPacketV6(raw)
 +	} else {
-+		s, err = tsParseFakeTCPPacketV4(raw)
++		s, tcpSlice, err = tsParseFakeTCPPacketV4NoCsum(raw)
 +	}
 +	if err != nil {
 +		return nil, nil
 +	}
++	sound := func() bool {
++		if e.isV6 {
++			return true
++		}
++		return tsSegmentSoundV4(s.srcIP, s.dstIP, tcpSlice)
++	}
 +	e.mu.Lock()
 +	defer e.mu.Unlock()
 +
++	if (e.st != tsFTStateEstab || s.flags&(tsFakeTCPFlagSYN|tsFakeTCPFlagRST) != 0) && !sound() {
++		return nil, nil
++	}
 +	if s.flags&tsFakeTCPFlagRST != 0 {
 +		return e.onReset(s), nil
 +	}
@@ -10217,7 +10236,8 @@ index 0000000..15544d0
 +		return nil, nil
 +	}
 +	if len(s.payload) > 0 {
-+		if end := s.seq + uint32(len(s.payload)); int32(end-e.rcvSeq) > 0 {
++		end := s.seq + uint32(len(s.payload))
++		if ahead := int32(end - e.rcvSeq); ahead > 0 && (ahead < tsFakeTCPFarAhead || sound()) {
 +			e.rcvSeq = end
 +		}
 +		e.arrived(uint32(len(s.payload)))
@@ -12729,10 +12749,10 @@ index 0000000..d8bf4f2
 +}
 diff --git a/extras/obfs/tsubasa_faketcp_test.go b/extras/obfs/tsubasa_faketcp_test.go
 new file mode 100644
-index 0000000..f8fc266
+index 0000000..8a51b32
 --- /dev/null
 +++ b/extras/obfs/tsubasa_faketcp_test.go
-@@ -0,0 +1,757 @@
+@@ -0,0 +1,815 @@
 +package obfs
 +
 +import (
@@ -13488,6 +13508,64 @@ index 0000000..f8fc266
 +	}
 +	if got := ftcpSess.maxWire; got != 1400-tsFakeTCPWireOverhead-tsFakeTCPRecordHdrLen {
 +		t.Fatalf("faketcp session maxWire=%d, want %d", got, 1400-tsFakeTCPWireOverhead-tsFakeTCPRecordHdrLen)
++	}
++}
++
++func TestFakeTCPChecksumOffloadAndRSCAcceptedOnEstablishedData(t *testing.T) {
++	cli := newTSFakeTCPEndpointV4(testFTCPIP4, 40020, testFTSIP4, 443, 1000, false)
++	srv := newTSFakeTCPEndpointV4(testFTSIP4, 443, testFTCPIP4, 40020, 5000, true)
++
++	badSYN := append([]byte(nil), cli.Open()...)
++	badSYN[tsFakeTCPIPv4HdrLen+16] ^= 0xFF
++	if send, _ := srv.OnPacket(badSYN); len(send) != 0 || srv.st != tsFTStateInit {
++		t.Fatal("bad checksum SYN must be rejected")
++	}
++
++	syn := cli.Open()
++	synack, _ := srv.OnPacket(syn)
++	if len(synack) != 1 {
++		t.Fatalf("expected SYN-ACK, got %d", len(synack))
++	}
++	badSYNACK := append([]byte(nil), synack[0]...)
++	badSYNACK[tsFakeTCPIPv4HdrLen+16] = 0
++	badSYNACK[tsFakeTCPIPv4HdrLen+17] = 0
++	if send, _ := cli.OnPacket(badSYNACK); len(send) != 0 || cli.Established() {
++		t.Fatal("zeroed checksum SYN-ACK must be rejected")
++	}
++	ack, _ := cli.OnPacket(synack[0])
++	srv.OnPacket(ack[0])
++	if !srv.Established() {
++		t.Fatal("server failed to establish")
++	}
++
++	data1 := cli.Seal([]byte("offload-zero"))
++	data1[tsFakeTCPIPv4HdrLen+16] = 0
++	data1[tsFakeTCPIPv4HdrLen+17] = 0
++	if _, d := srv.OnPacket(data1); len(d) != 1 || string(d[0]) != "offload-zero" {
++		t.Fatalf("expected offload-zero data delivered, got %v", d)
++	}
++	if srv.rcvSeq != 1001+uint32(len("offload-zero")) {
++		t.Fatalf("expected rcvSeq advanced, got %d", srv.rcvSeq)
++	}
++
++	prevRcv := srv.rcvSeq
++	farPkt := tsBuildFakeTCPPacketV4(tsFakeTCPSegment{
++		srcIP: testFTCPIP4, dstIP: testFTSIP4, srcPort: 40020, dstPort: 443,
++		seq: prevRcv + tsFakeTCPFarAhead + 100, ack: 5001, flags: tsFakeTCPFlagPSH | tsFakeTCPFlagACK,
++		payload: []byte("far"), ttl: 128,
++	})
++	farPkt[tsFakeTCPIPv4HdrLen+16] ^= 0xFF
++	if _, d := srv.OnPacket(farPkt); len(d) != 1 || string(d[0]) != "far" {
++		t.Fatalf("expected far data delivered, got %v", d)
++	}
++	if srv.rcvSeq != prevRcv {
++		t.Fatalf("far-ahead bad-checksum data must not advance rcvSeq: got %d want %d", srv.rcvSeq, prevRcv)
++	}
++
++	badRST := append([]byte(nil), cli.Reset()...)
++	badRST[tsFakeTCPIPv4HdrLen+16] ^= 0xFF
++	if send, _ := srv.OnPacket(badRST); len(send) != 0 || !srv.Established() {
++		t.Fatal("bad checksum RST must be rejected")
 +	}
 +}
 diff --git a/extras/obfs/tsubasa_faketcp_track.go b/extras/obfs/tsubasa_faketcp_track.go
