@@ -1,4 +1,4 @@
-From b80903dd38901b4a7538e3d02e7b0b21913421f4 Mon Sep 17 00:00:00 2001
+From d97555f18d8eb96443ece7bae9e480e5ea1c2143 Mon Sep 17 00:00:00 2001
 From: Syncony <110027245+Syncony@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 17:02:31 +0800
 Subject: [PATCH] fix(tsubasa,bbr): fix BBR unit mismatch, ARM64 FEC slope,
@@ -12,11 +12,11 @@ Subject: [PATCH] fix(tsubasa,bbr): fix BBR unit mismatch, ARM64 FEC slope,
  extras/obfs/tsubasa_conn.go                   |  70 ++++++--
  extras/obfs/tsubasa_faketcp.go                |  12 ++
  extras/obfs/tsubasa_faketcp_linux.go          |  37 ++--
- extras/obfs/tsubasa_faketcp_linux_test.go     |  47 +++++
+ extras/obfs/tsubasa_faketcp_linux_test.go     |  79 +++++++++
  extras/obfs/tsubasa_faketcp_pieces_linux.go   |   8 +-
  extras/obfs/tsubasa_fec_extra_arm64_test.go   |  21 +++
  extras/obfs/tsubasa_fec_kernel_arm64.go       |  18 +-
- 11 files changed, 371 insertions(+), 37 deletions(-)
+ 11 files changed, 403 insertions(+), 37 deletions(-)
 
 diff --git a/core/internal/congestion/bbr/bbr_adaptive.go b/core/internal/congestion/bbr/bbr_adaptive.go
 index 4402495..03b6ea2 100644
@@ -530,7 +530,7 @@ index 76ff1e7..eaec022 100644
  		if hlen == 0 {
  			if ep.isClosed() {
 diff --git a/extras/obfs/tsubasa_faketcp_linux_test.go b/extras/obfs/tsubasa_faketcp_linux_test.go
-index 334400f..774b75a 100644
+index 334400f..4cce8fb 100644
 --- a/extras/obfs/tsubasa_faketcp_linux_test.go
 +++ b/extras/obfs/tsubasa_faketcp_linux_test.go
 @@ -3,11 +3,13 @@
@@ -547,7 +547,7 @@ index 334400f..774b75a 100644
  	"unsafe"
  
  	"golang.org/x/sys/unix"
-@@ -54,3 +56,48 @@ func TestSendmmsgRawErrorReturnsZero(t *testing.T) {
+@@ -54,3 +56,80 @@ func TestSendmmsgRawErrorReturnsZero(t *testing.T) {
  		t.Fatalf("expected n=0 on sendmmsg error, got n=%d", n)
  	}
  }
@@ -566,25 +566,57 @@ index 334400f..774b75a 100644
 +}
 +
 +func TestSendmmsgRawNonBlocking(t *testing.T) {
-+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 +	if err != nil {
-+		t.Fatalf("Socketpair failed: %v", err)
++		t.Fatalf("Listen failed: %v", err)
 +	}
-+	defer unix.Close(fds[0])
-+	defer unix.Close(fds[1])
-+	_ = unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
++	defer ln.Close()
 +
-+	payload := make([]byte, 1024)
-+	for i := 0; i < 4096; i++ {
-+		if err := unix.Send(fds[0], payload, unix.MSG_DONTWAIT); errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
-+			break
++	accepted := make(chan net.Conn, 1)
++	go func() {
++		c, aerr := ln.Accept()
++		if aerr == nil {
++			accepted <- c
 +		}
++	}()
++	c1, err := net.Dial("tcp4", ln.Addr().String())
++	if err != nil {
++		t.Fatalf("Dial failed: %v", err)
++	}
++	defer c1.Close()
++	c2 := <-accepted
++	defer c2.Close()
++
++	_ = c1.(*net.TCPConn).SetWriteBuffer(4096)
++	_ = c2.(*net.TCPConn).SetReadBuffer(4096)
++	f, err := c1.(*net.TCPConn).File()
++	if err != nil {
++		t.Fatalf("File() failed: %v", err)
++	}
++	defer f.Close()
++	fd := int(f.Fd())
++	if err := unix.SetNonblock(fd, false); err != nil {
++		t.Fatalf("SetNonblock(false) failed: %v", err)
++	}
++
++	payload := make([]byte, 4096)
++	filled := false
++	for i := 0; i < 4096; i++ {
++		if err := unix.Send(fd, payload, unix.MSG_DONTWAIT); errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EWOULDBLOCK) {
++			filled = true
++			break
++		} else if err != nil {
++			t.Fatalf("fill send failed: %v", err)
++		}
++	}
++	if !filled {
++		t.Fatal("failed to fill TCP send buffer")
 +	}
 +
 +	var hdrs [1][tsFakeTCPHdrMost]byte
 +	done := make(chan error, 1)
 +	go func() {
-+		_, e := tsSendmmsgRaw(fds[0], false, netip.MustParseAddr("127.0.0.1"), hdrs[:], tsFakeTCPIPv4HdrLen+tsFakeTCPHdrLen, [][]byte{payload})
++		_, e := tsSendmmsgRaw(fd, false, netip.MustParseAddr("127.0.0.1"), hdrs[:], tsFakeTCPIPv4HdrLen+tsFakeTCPHdrLen, [][]byte{payload})
 +		done <- e
 +	}()
 +	select {
